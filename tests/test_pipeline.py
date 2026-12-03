@@ -150,6 +150,51 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertEqual((meta["temperature"], meta["top_p"], meta["top_k"]), (0.7, 0.8, 20))
             self.assertEqual(len(list(topk.glob("*-*.json"))), 6)
 
+    def test_micro_batch_matches_one_pass(self):
+        """--micro-batch: margins from the whole batch, gradients in chunks = one pass over the batch."""
+        from safetensors.torch import load_file
+        from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
+
+        import train
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tok = AutoTokenizer.from_pretrained(TOKENIZER)
+            cfg = Qwen3Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64,
+                              num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+                              head_dim=16, max_position_embeddings=512, tie_word_embeddings=True)
+            torch.manual_seed(0)
+            model_dir = tmp / "tiny"
+            Qwen3ForCausalLM(cfg).save_pretrained(model_dir)
+            tok.save_pretrained(model_dir)
+            data = (ROOT / "data/uf_original_train.jsonl").read_text(encoding="utf-8").splitlines()[:16]
+            train_file = tmp / "train.jsonl"
+            train_file.write_text("\n".join(data), encoding="utf-8")
+            for margin in (["--margin", "calibrated"], ["--margin", "calibrated", "--k-ema", "0.5"],
+                           ["--reward", "dpo", "--margin", "calibrated", "--no-lora"]):
+                common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
+                          "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "8", "--max-length", "96",
+                          "--max-prompt", "48", "--lr", "1e-3", "--checkpoint-every", "0"] + margin
+                one, two = tmp / "one", tmp / "two"
+                train.main(common + ["--output", str(one)])
+                train.main(common + ["--micro-batch", "3", "--output", str(two)])
+                m1 = [json.loads(l) for l in (one / "metrics.jsonl").read_text().splitlines()]
+                m2 = [json.loads(l) for l in (two / "metrics.jsonl").read_text().splitlines()]
+                self.assertEqual(len(m1), 2)
+                for a, b in zip(m1, m2):
+                    for key in ("loss", "calib_k", "gamma_mean", "reward_gap"):
+                        # padding widths differ between chunks: float noise, amplified in k when var is tiny
+                        self.assertTrue(math.isclose(a[key], b[key], rel_tol=1e-3, abs_tol=1e-4),
+                                        f"{margin} {key}: {a[key]} vs {b[key]}")
+                name = "adapter_model.safetensors" if (one / "adapter_model.safetensors").exists() else "model.safetensors"
+                w1, w2 = load_file(one / name), load_file(two / name)
+                for key in w1:
+                    torch.testing.assert_close(w1[key], w2[key], rtol=1e-3, atol=1e-4)
+                shutil.rmtree(one)
+                shutil.rmtree(two)
+            with self.assertRaises(SystemExit):
+                train.main(common + ["--micro-batch", "3", "--accumulate", "2", "--output", str(tmp / "bad")])
+
     def test_resume_matches_uninterrupted(self):
         """Kill training mid-run, resume from the checkpoint, and get the same run as without the kill."""
         from unittest import mock

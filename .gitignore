@@ -41,6 +41,9 @@ figures/png/simpo/*
 AGENTS.md
 render_docs.py
 discussion.txt
+discussion2.txt
+discussion3.txt
+DPO_Variants_Objectives.md
 
 # Course reports and slides (final paper, presentations), local only
 presentations/
@@ -52,3 +55,8 @@ presentations/
 .idea/
 Thumbs.db
 .DS_Store
+
+# test set: every test_prefs prompt; on-policy pairs and samples
+data/uf_test2000.jsonl
+data/uf_onpolicy_*
+data/onpolicy/

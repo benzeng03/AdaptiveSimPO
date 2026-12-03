@@ -99,6 +99,33 @@ class DecodeTests(unittest.TestCase):
             self.assertEqual([r["prompt"] for r in s13], ["Hi", "Name a fruit.", "2+2?"])  # unique, in order
             self.assertTrue(all(r["tokens"] <= 6 for r in s13 + s21))
             self.assertNotEqual([r["generated_text"] for r in s13], [r["generated_text"] for r in s21])
+            # token_ids / logprobs: the sampled tokens (stop token included) and their raw log-probabilities,
+            # which a plain forward pass of the same model reproduces
+            model = Qwen3ForCausalLM.from_pretrained(tmp / "tiny").eval()
+            texts = decode.chat_texts(tok, ["Hi", "Name a fruit.", "2+2?"])
+            for r, text in zip(s13 + s21, texts + texts):
+                self.assertEqual(len(r["token_ids"]), len(r["logprobs"]))
+                self.assertIn(len(r["token_ids"]), (r["tokens"], r["tokens"] + 1))
+                p_ids = tok(text, add_special_tokens=False).input_ids
+                self.assertEqual(r["prompt_token_ids"], p_ids)
+                x = torch.tensor([p_ids + r["token_ids"]])
+                with torch.no_grad():
+                    lp = torch.log_softmax(model(x).logits[0, len(p_ids) - 1:-1].float(), -1)
+                want = lp.gather(1, x[0, len(p_ids):].unsqueeze(1)).squeeze(1).tolist()
+                for a, b in zip(r["logprobs"], want):  # decode runs in bf16; temperature 0.8 would move ~25%
+                    self.assertAlmostEqual(a, b, delta=0.02)
+            self.assertTrue(json.loads((out / "decode_args.json").read_text(encoding="utf-8"))["logprobs"])
+            old = tmp / "old"  # decoded before logprobs were stored: finished seeds stay, new seeds refuse
+            old.mkdir()
+            meta = json.loads((out / "decode_args.json").read_text(encoding="utf-8"))
+            del meta["logprobs"]
+            (old / "decode_args.json").write_text(json.dumps(meta), encoding="utf-8")
+            (old / "output_13.jsonl").write_text((out / "output_13.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
+            old_args = [a if a != str(out) else str(old) for a in args]
+            decode.main(old_args[:old_args.index("--seeds")] + ["--seeds", "13"] + old_args[old_args.index("--seeds") + 3:])
+            self.assertNotIn("logprobs", json.loads((old / "decode_args.json").read_text(encoding="utf-8")))
+            with self.assertRaises(SystemExit):
+                decode.main(old_args)
             before = (out / "output_13.jsonl").stat().st_mtime_ns
             decode.main(args + ["--seeds", "13", "21", "42"])  # finished seeds are kept, 42 is added
             self.assertEqual((out / "output_13.jsonl").stat().st_mtime_ns, before)
@@ -114,6 +141,16 @@ class DecodeTests(unittest.TestCase):
             self.assertEqual((meta["temperature"], meta["top_p"], meta["top_k"]), (0.7, 0.8, 20))
             records, _ = annotate.combine(out)
             self.assertEqual(len(records[0]["all_generated_responses"]), 3)
+            self.assertEqual(records[0]["logprob_model"], str(tmp / "tiny"))
+            # the pairs carry the kept answers' sampled tokens and logprobs (read back by train.py through
+            # modeling.stored_logp_sums, tested in test_stored_logprobs)
+            pair = annotate.binarize(records[0], [0.0, 2.0, 1.0])
+            self.assertEqual(pair["prompt_token_ids"], records[0]["prompt_token_ids"])
+            for key, i in (("chosen", 1), ("rejected", 0)):
+                self.assertEqual(pair[f"{key}_token_ids"], records[0]["all_token_ids"][i])
+                self.assertEqual(pair[f"{key}_logprobs"], records[0]["all_logprobs"][i])
+            self.assertNotIn("chosen_token_ids", annotate.binarize(dict(prompt="p", all_generated_responses=["a", "b"]),
+                                                                  [1.0, 0.0]))
 
 
 if __name__ == "__main__":

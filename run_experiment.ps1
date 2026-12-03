@@ -146,7 +146,7 @@ try {
     foreach ($name in $names) {
         if ($name -like "fixed-g*") { continue }
         if ($genNames -and $genNames -notcontains $name) { continue }
-        Invoke-Python -u research\llm_judge.py $gen --variant $name --baseline $baseline --model gpt-6.2-sol --effort medium
+        Invoke-Python -u research\llm_judge.py $gen --variant $name --baseline $baseline --model gpt-6.2-sol --effort low
     }
     Invoke-Python -u summarize.py $RunDir
 } finally {

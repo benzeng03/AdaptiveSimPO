@@ -129,6 +129,16 @@ for lr in "${lrs[@]}"; do
   for spec in $VARIANTS; do
     case "$spec" in
       calibrated) names+=("calibrated$suffix"); train_args+=("--lr $lr --beta $BETA --margin calibrated") ;;
+      calibrated-het:*) h=$(printf '%g' "${spec#calibrated-het:}"); names+=("calibrated-het$h$suffix")
+               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-het $h") ;;
+      median) names+=("median$suffix"); train_args+=("--lr $lr --beta $BETA --margin median") ;;
+      zscore) names+=("zscore$suffix"); train_args+=("--lr $lr --beta $BETA --margin zscore") ;;
+      calibrated-kgrad) names+=("calibrated-kgrad$suffix")
+               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-grad") ;;
+      calibrated-median) names+=("calibrated-median$suffix")
+               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-center median") ;;
+      calibrated-kgrad-median) names+=("calibrated-kgrad-median$suffix")
+               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-grad --k-center median") ;;
       calibrated-ema:*) b=$(printf '%g' "${spec#calibrated-ema:}"); names+=("calibrated-ema$b$suffix")
                train_args+=("--lr $lr --beta $BETA --margin calibrated --k-ema $b") ;;
       calibrated-logistic) names+=("calibrated-logistic$suffix")
@@ -144,6 +154,18 @@ for lr in "${lrs[@]}"; do
                train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin calibrated --k-ema $b") ;;
       dpo-fixed:*) g=$(printf '%g' "${spec#dpo-fixed:}"); names+=("dpo$(dpo_tag)-fixed-g$g$suffix")
                train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin fixed --gamma $g") ;;
+      zeroparam|zeroparam-*)   # zeroparam[-mad|-sd][-inner|-rank|-phi0|-phimu][-q<p>|-eq<p>]
+               rest=${spec#zeroparam}; zp="--zp-sigma warmup"
+               [[ $rest == -mad* ]] && { zp="--zp-sigma mad"; rest=${rest#-mad}; }
+               [[ $rest == -sd* ]] && { zp="--zp-sigma sd"; rest=${rest#-sd}; }
+               if [[ $rest =~ -eq([0-9.]+)$ ]]; then zp="$zp --zp-margin-quantile ${BASH_REMATCH[1]} --zp-margin-empirical"; rest=${rest%-eq*}
+               elif [[ $rest =~ -q([0-9.]+)$ ]]; then zp="$zp --zp-margin-quantile ${BASH_REMATCH[1]}"; rest=${rest%-q*}; fi
+               case "$rest" in -inner) zp="$zp --zp-weight none" ;; -rank) zp="$zp --zp-weight rank" ;;
+                 -phi0) zp="$zp --zp-weight phi0" ;; -phimu) zp="$zp --zp-weight phimu" ;;
+                 "") zp="$zp --zp-weight moment" ;;
+                 *) echo "unknown zeroparam variant $spec" >&2; exit 2 ;; esac
+               # no --beta: zeroparam's gap is the plain mean log-prob difference (beta 1; it cancels in r / sigma0)
+               names+=("$spec$suffix"); train_args+=("--lr $lr --margin zeroparam $zp") ;;
       *) echo "unknown variant $spec (use fixed:<gamma>, calibrated[-logistic][-ema:<decay>], dpo-fixed:<gamma> or dpo-calibrated[-ema:<decay>])" >&2; exit 2 ;;
     esac
   done

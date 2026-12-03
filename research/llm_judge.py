@@ -13,7 +13,7 @@ temporary folder), and each batch result is cached under GEN/llm-judge-<model>-<
 interrupted run resumes.
 
     python research/llm_judge.py outputs/run-C/generations-ae128-seed42-g16 \
-        --variant calibrated --baseline fixed-g2 --model gpt-6.2-sol --effort medium
+        --variant calibrated --baseline fixed-g2 --model gpt-6.2-sol --effort low
 """
 import argparse
 import json
@@ -122,7 +122,9 @@ def main(argv=None):
     p.add_argument("--variant", required=True)
     p.add_argument("--baseline", required=True)
     p.add_argument("--model", default="gpt-6.2-sol")
-    p.add_argument("--effort", default="medium")
+    p.add_argument("--effort", default="low",
+                   help="reasoning effort; low by default (a 50-prompt check gave the same verdicts as medium "
+                        "within medium's own rerun noise). The cache directory name includes it.")
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--retries", type=int, default=2)

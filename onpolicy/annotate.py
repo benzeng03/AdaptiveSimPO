@@ -5,7 +5,10 @@ RLHFlow/ArmoRM-Llama3-8B-v0.1, one conversation at a time through its chat templ
 highest-scoring answer as chosen and the lowest-scoring one as rejected (first index on ties).
 
 Writes OUT (JSONL, the training format: prompt, chosen, rejected, score_chosen, score_rejected, plus
-all_generated_responses and all_rm_scores). Scores are cached in OUT.scores.jsonl, so a rerun
+all_generated_responses and all_rm_scores). When decode.py stored token ids and log-probabilities,
+each pair also carries prompt_token_ids, chosen_/rejected_token_ids, chosen_/rejected_logprobs and
+logprob_model (the sampling model): train.py takes the base model's reward gaps from them instead of
+a forward pass (modeling.stored_logp_sums). Scores are cached in OUT.scores.jsonl, so a rerun
 continues after an interruption.
 
     python onpolicy/annotate.py --input-dir data/onpolicy/train4096 --output data/uf_onpolicy_train4096.jsonl
@@ -25,6 +28,8 @@ def combine(input_dir):
         raise SystemExit(f"{input_dir}: need at least two output_<seed>.jsonl files, found {len(files)}")
     # iterate the file, not str.splitlines(): that also splits at U+2028 / U+2029 inside JSON strings
     runs = [[json.loads(l) for l in open(f, encoding="utf-8") if l.strip()] for f in files]
+    meta = Path(input_dir) / "decode_args.json"
+    model = json.loads(meta.read_text(encoding="utf-8")).get("model") if meta.exists() else None
     if len({len(r) for r in runs}) != 1:
         raise SystemExit(f"{input_dir}: seed files have different lengths")
     records, identical = [], 0
@@ -35,8 +40,15 @@ def combine(input_dir):
         if len(set(texts)) == 1:
             identical += 1
             continue
-        records.append(dict(prompt=rows[0]["prompt"], all_generated_responses=texts))
+        record = dict(prompt=rows[0]["prompt"], all_generated_responses=texts)
+        if all(k in r for r in rows for k in LOGPROB_KEYS):  # decoded with token ids and logprobs
+            record.update(prompt_token_ids=rows[0]["prompt_token_ids"], logprob_model=model,
+                          all_token_ids=[r["token_ids"] for r in rows], all_logprobs=[r["logprobs"] for r in rows])
+        records.append(record)
     return records, identical
+
+
+LOGPROB_KEYS = ("token_ids", "logprobs", "prompt_token_ids")
 
 
 def binarize(record, scores):
@@ -44,9 +56,15 @@ def binarize(record, scores):
     hi = max(range(len(scores)), key=lambda i: (scores[i], -i))
     lo = min(range(len(scores)), key=lambda i: (scores[i], i))
     resp = record["all_generated_responses"]
-    return dict(prompt=record["prompt"], chosen=resp[hi], rejected=resp[lo],
-                score_chosen=scores[hi], score_rejected=scores[lo],
-                all_generated_responses=resp, all_rm_scores=scores)
+    out = dict(prompt=record["prompt"], chosen=resp[hi], rejected=resp[lo],
+               score_chosen=scores[hi], score_rejected=scores[lo],
+               all_generated_responses=resp, all_rm_scores=scores)
+    if "all_token_ids" in record:  # the sampling model's own log-probabilities of the two kept answers
+        ids, lps = record["all_token_ids"], record["all_logprobs"]
+        out.update(prompt_token_ids=record["prompt_token_ids"], logprob_model=record["logprob_model"],
+                   chosen_token_ids=ids[hi], chosen_logprobs=lps[hi],
+                   rejected_token_ids=ids[lo], rejected_logprobs=lps[lo])
+    return out
 
 
 def armorm_scorer(path, device):
