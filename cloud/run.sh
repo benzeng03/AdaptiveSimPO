@@ -1,21 +1,19 @@
 #!/usr/bin/env bash
-# Train, score and generate on a Linux GPU machine: the cloud counterpart of run_experiment.ps1.
+# Train, score and generate on a Linux GPU machine.
 # GPT judging uses the local Codex app, so it is not run here: download the run directory
 # (the script packs it as outputs/<run>.tar.gz) and judge locally (cloud/GUIDE.zh.md, step 9).
 #
-#   bash cloud/run.sh                                     # fixed:0,1,2 + calibrated, 384 tokens
-#   bash cloud/run.sh --variants "fixed:2 calibrated" --no-length-limit --alpaca 805 --arena 500
+#   bash cloud/run.sh                                     # fixed:1 + Z0, 384 tokens
+#   bash cloud/run.sh --variants "fixed:1 zeroparam" --simpo-length --alpaca 805 --arena 500
 #   bash cloud/run.sh --full --lr "3e-7 1e-6 3e-6 1e-5" ...  # full fine-tuning, every variant at 4 lrs
 #   bash cloud/run.sh --run-dir outputs/run-X --skip-train --alpaca 805   # reuse trained models
 #   bash cloud/run.sh ... --shutdown                      # power the VM off at the end
 #   bash cloud/run.sh --run-dir outputs/run-X <same options>   # resume after an interruption
 #
 # Options (defaults = the reported setup):
-#   --variants "SPEC ..."   space-separated fixed:<gamma> | calibrated[-logistic][-ema:<decay>] | dpo-fixed:<gamma> | dpo-calibrated[-ema:<decay>]
-#                           ["fixed:0 fixed:1 fixed:2 calibrated"]
-#                           (calibrated-ema:0.9 = train.py --k-ema 0.9, named calibrated-ema0.9;
-#                            calibrated-logistic = --k-family logistic; calibrated-logistic-ema:0.9 both;
-#                            dpo-* = --reward dpo (DPO reward gap, beta --dpo-beta), named dpo-calibrated, dpo-calibrated-ema0.9, dpo-fixed-g0)
+#   --variants "SPEC ..."   space-separated fixed:<gamma> | zeroparam | dpo-fixed:<gamma>      ["fixed:1 zeroparam"]
+#                           (zeroparam = Z0, named zeroparam-sd-inner; dpo-fixed:<gamma> = --reward dpo with beta
+#                            --dpo-beta, named dpo-fixed-g<gamma>; fixed uses --beta)
 #   --lr "LR ..."           one or more learning rates; with several, every variant is trained at each
 #                           and named <variant>-lr<LR>, e.g. fixed-g2-lr1e-05            [1e-4]
 #   --full                  full fine-tuning instead of LoRA (fp32 master weights, see train.py)
@@ -38,14 +36,13 @@
 #   --skip-train --skip-gen --shutdown
 #   --train-data --dev-data --test-data FILE                [data/uf_train4096 / uf_dev500 / uf_test1486]
 #                           --dev-data none: no dev split; models are scored and selected on the test set only
-# Generation: the baseline and the calibrated variant (with several lrs, the calibrated one with
-# the best dev+test accuracy). Full-model weights stay on the VM: the packed archive leaves them out.
+# Generation: the baseline and Z0 (with several lrs, the Z0 model with the best dev+test accuracy). Full-model weights stay on the VM: the packed archive leaves them out.
 # Env: PY (interpreter, default .venv/bin/python), EXTRA_TRAIN_ARGS (e.g. "--max-steps 2" for a smoke test).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PY:-.venv/bin/python}"
 
-VARIANTS="fixed:0 fixed:1 fixed:2 calibrated"
+VARIANTS="fixed:1 zeroparam"
 RUN_DIR=""; LRS=0.0001; EPOCHS=1; BS=16; SEED=42; BETA=2; DPO_BETA=0.1; FULL=0; MASTER=cpu; SCHEDULE=constant
 TEMP=0.9; TOP_P=1; TOP_K=0; ATTN=""; GRAD_CKPT=1
 MAX_LEN=384; MAX_PROMPT=192; TRUNC=always
@@ -128,45 +125,13 @@ for lr in "${lrs[@]}"; do
   suffix=""; [ ${#lrs[@]} -gt 1 ] && suffix="-lr$(printf '%g' "$lr")"
   for spec in $VARIANTS; do
     case "$spec" in
-      calibrated) names+=("calibrated$suffix"); train_args+=("--lr $lr --beta $BETA --margin calibrated") ;;
-      calibrated-het:*) h=$(printf '%g' "${spec#calibrated-het:}"); names+=("calibrated-het$h$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-het $h") ;;
-      median) names+=("median$suffix"); train_args+=("--lr $lr --beta $BETA --margin median") ;;
-      zscore) names+=("zscore$suffix"); train_args+=("--lr $lr --beta $BETA --margin zscore") ;;
-      calibrated-kgrad) names+=("calibrated-kgrad$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-grad") ;;
-      calibrated-median) names+=("calibrated-median$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-center median") ;;
-      calibrated-kgrad-median) names+=("calibrated-kgrad-median$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-grad --k-center median") ;;
-      calibrated-ema:*) b=$(printf '%g' "${spec#calibrated-ema:}"); names+=("calibrated-ema$b$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-ema $b") ;;
-      calibrated-logistic) names+=("calibrated-logistic$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-family logistic") ;;
-      calibrated-logistic-ema:*) b=$(printf '%g' "${spec#calibrated-logistic-ema:}")
-               names+=("calibrated-logistic-ema$b$suffix")
-               train_args+=("--lr $lr --beta $BETA --margin calibrated --k-family logistic --k-ema $b") ;;
       fixed:*) g=$(printf '%g' "${spec#fixed:}"); names+=("fixed-g$g$suffix")
                train_args+=("--lr $lr --beta $BETA --margin fixed --gamma $g") ;;
-      dpo-calibrated) names+=("dpo$(dpo_tag)-calibrated$suffix")
-               train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin calibrated") ;;
-      dpo-calibrated-ema:*) b=$(printf '%g' "${spec#dpo-calibrated-ema:}"); names+=("dpo$(dpo_tag)-calibrated-ema$b$suffix")
-               train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin calibrated --k-ema $b") ;;
       dpo-fixed:*) g=$(printf '%g' "${spec#dpo-fixed:}"); names+=("dpo$(dpo_tag)-fixed-g$g$suffix")
                train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin fixed --gamma $g") ;;
-      zeroparam|zeroparam-*)   # zeroparam[-mad|-sd][-inner|-rank|-phi0|-phimu][-q<p>|-eq<p>]
-               rest=${spec#zeroparam}; zp="--zp-sigma warmup"
-               [[ $rest == -mad* ]] && { zp="--zp-sigma mad"; rest=${rest#-mad}; }
-               [[ $rest == -sd* ]] && { zp="--zp-sigma sd"; rest=${rest#-sd}; }
-               if [[ $rest =~ -eq([0-9.]+)$ ]]; then zp="$zp --zp-margin-quantile ${BASH_REMATCH[1]} --zp-margin-empirical"; rest=${rest%-eq*}
-               elif [[ $rest =~ -q([0-9.]+)$ ]]; then zp="$zp --zp-margin-quantile ${BASH_REMATCH[1]}"; rest=${rest%-q*}; fi
-               case "$rest" in -inner) zp="$zp --zp-weight none" ;; -rank) zp="$zp --zp-weight rank" ;;
-                 -phi0) zp="$zp --zp-weight phi0" ;; -phimu) zp="$zp --zp-weight phimu" ;;
-                 "") zp="$zp --zp-weight moment" ;;
-                 *) echo "unknown zeroparam variant $spec" >&2; exit 2 ;; esac
-               # no --beta: zeroparam's gap is the plain mean log-prob difference (beta 1; it cancels in r / sigma0)
-               names+=("$spec$suffix"); train_args+=("--lr $lr --margin zeroparam $zp") ;;
-      *) echo "unknown variant $spec (use fixed:<gamma>, calibrated[-logistic][-ema:<decay>], dpo-fixed:<gamma> or dpo-calibrated[-ema:<decay>])" >&2; exit 2 ;;
+      zeroparam|zeroparam-sd-inner)   # no --beta: Z0's gap is the plain mean log-prob difference (beta cancels)
+               names+=("zeroparam-sd-inner$suffix"); train_args+=("--lr $lr --margin zeroparam") ;;
+      *) echo "unknown variant $spec (use fixed:<gamma>, zeroparam or dpo-fixed:<gamma>)" >&2; exit 2 ;;
     esac
   done
 done
@@ -204,35 +169,35 @@ fi
 
 gen_names=()
 fixed=(); for n in "${names[@]}"; do [[ $n == fixed-g* ]] && fixed+=("$n"); done
-calibrated=(); for n in "${names[@]}"; do [[ $n == calibrated* ]] && calibrated+=("$n"); done
+z0=(); for n in "${names[@]}"; do [[ $n == zeroparam* ]] && z0+=("$n"); done
 if [ ${#fixed[@]} -gt 0 ]; then
   # "test" in reports = dev + test merged (1986 pairs), or the test set alone with --dev-data none;
   # the fixed baseline is the best one there.
   DEVTEST="$RUN_DIR/devtest1986_scores.json"; [ -n "$DEV_DATA" ] || DEVTEST="$RUN_DIR/testset_scores.json"
   "$PY" research/devtest_scores.py "$RUN_DIR" --baseline "${fixed[0]}" --dev-data "${DEV_DATA:-none}" \
     --test-data "$TEST_DATA" --out "$DEVTEST" > /dev/null
-  read -r best best_cal < <("$PY" - "$DEVTEST" <<'EOF'
+  read -r best best_z0 < <("$PY" - "$DEVTEST" <<'EOF'
 import json, re, sys
 rows = json.load(open(sys.argv[1]))["results"]
 gamma = lambda n: float(re.match(r"fixed-g([0-9.]+)", n).group(1))
 fixed = sorted((r for r in rows if r["adapter"].startswith("fixed-g")),
                key=lambda r: (-r["correct"], gamma(r["adapter"]), r["adapter"]))
-cal = sorted((r for r in rows if r["adapter"].startswith("calibrated")),
-             key=lambda r: (-r["correct"], r["adapter"]))
-print(fixed[0]["adapter"], cal[0]["adapter"] if cal else "-")
+z0 = sorted((r for r in rows if r["adapter"].startswith("zeroparam")),
+            key=lambda r: (-r["correct"], r["adapter"]))
+print(fixed[0]["adapter"], z0[0]["adapter"] if z0 else "-")
 EOF
 )
   BASELINE=${BASELINE:-$best}
-  echo "=== $([ -n "$DEV_DATA" ] && echo dev+test || echo test-set) accuracy (baseline $BASELINE; best fixed: $best; best calibrated: $best_cal)"
+  echo "=== $([ -n "$DEV_DATA" ] && echo dev+test || echo test-set) accuracy (baseline $BASELINE; best fixed: $best; best Z0: $best_z0)"
   "$PY" research/devtest_scores.py "$RUN_DIR" --baseline "$BASELINE" --dev-data "${DEV_DATA:-none}" \
     --test-data "$TEST_DATA" --out "$DEVTEST"
   gen_names+=("$BASELINE")
-  if [ ${#calibrated[@]} -gt 1 ]; then gen_names+=("$best_cal"); else gen_names+=("${calibrated[@]}"); fi
+  if [ ${#z0[@]} -gt 1 ]; then gen_names+=("$best_z0"); else gen_names+=("${z0[@]}"); fi
 else
-  gen_names=("${calibrated[@]}")
+  gen_names=("${z0[@]}")
 fi
 
-# ---- generate: the baseline and the calibrated variant answer the same prompts
+# ---- generate: the baseline and Z0 answer the same prompts
 if [ "$SKIP_GEN" = 0 ] && [ ${#gen_names[@]} -gt 0 ] && { [ "$ALPACA" -gt 0 ] || [ "$ARENA" -gt 0 ]; }; then
   gen=(); for n in "${gen_names[@]}"; do gen+=(--adapter "$n=$RUN_DIR/$n"); done
   tag=""; [ "$GROUP" != 8 ] && tag="-g$GROUP"

@@ -8,7 +8,11 @@ from pathlib import Path
 
 import torch
 
-from tests.test_sft_adapt import TOKENIZER, rows, tiny
+from tests.test_zeroparam import ROWS, TOKENIZER, tiny
+
+
+def rows(n):
+    return [json.loads(l) for l in ROWS.read_text(encoding="utf-8").splitlines()[:n]]
 
 
 def attach(row, model, tok, name):
@@ -44,27 +48,25 @@ class StoredLogprobTests(unittest.TestCase):
     def test_matches_forward_where_the_encoding_keeps_the_sampled_tokens(self):
         from adaptive_simpo.modeling import batch_logp_sums, encode_pair, prompt_ids, stored_logp_sums
         for max_length, max_prompt, truncation in ((2048, 1024, "simpo"), (256, 128, "always"), (96, 48, "simpo")):
-            for exclude_eos in (False, True):
-                enc = dict(max_length=max_length, max_prompt=max_prompt, truncation=truncation)
-                with torch.no_grad():
-                    fwd = torch.stack(batch_logp_sums(self.model, self.rows, self.tok, device="cpu",
-                                                      exclude_eos=exclude_eos, **enc)[:4], 1)
-                used = 0
-                for row, want in zip(self.rows, fwd):
-                    got = stored_logp_sums(row, self.tok, exclude_eos=exclude_eos, **enc)
-                    (ids, labels), _ = encode_pair(row, self.tok, chat_prompt=True, **enc)
-                    cut = labels.count(-100) < len(prompt_ids(self.tok, row["prompt"]))
-                    self.assertEqual(got is None, cut, (enc, exclude_eos))  # only a cut prompt is refused here
-                    if got is not None:
-                        used += 1
-                        torch.testing.assert_close(torch.tensor(got, dtype=torch.float64), want.double(),
-                                                   rtol=1e-4, atol=1e-3)
-                if max_length == 2048:
-                    self.assertEqual(used, len(self.rows))  # nothing cut: every pair from the stored logprobs
-                if max_length == 96:
-                    self.assertGreater(len(self.rows), used)  # long prompts cut: those need the forward pass
-                    # answers cut to max_length - max_prompt are scored as prefix sums of the stored logprobs
-                    self.assertGreater(used, 0)
+            enc = dict(max_length=max_length, max_prompt=max_prompt, truncation=truncation)
+            with torch.no_grad():
+                fwd = torch.stack(batch_logp_sums(self.model, self.rows, self.tok, device="cpu", **enc), 1)
+            used = 0
+            for row, want in zip(self.rows, fwd):
+                got = stored_logp_sums(row, self.tok, **enc)
+                (ids, labels), _ = encode_pair(row, self.tok, chat_prompt=True, **enc)
+                cut = labels.count(-100) < len(prompt_ids(self.tok, row["prompt"]))
+                self.assertEqual(got is None, cut, enc)  # only a cut prompt is refused here
+                if got is not None:
+                    used += 1
+                    torch.testing.assert_close(torch.tensor(got, dtype=torch.float64), want.double(),
+                                               rtol=1e-4, atol=1e-3)
+            if max_length == 2048:
+                self.assertEqual(used, len(self.rows))  # nothing cut: every pair from the stored logprobs
+            if max_length == 96:
+                self.assertGreater(len(self.rows), used)  # long prompts cut: those need the forward pass
+                # answers cut to max_length - max_prompt are scored as prefix sums of the stored logprobs
+                self.assertGreater(used, 0)
 
     def test_refuses_tokens_the_encoding_does_not_reproduce(self):
         from adaptive_simpo.modeling import stored_logp_sums
@@ -89,7 +91,7 @@ class StoredLogprobTests(unittest.TestCase):
         data.write_text("".join(json.dumps(r) + "\n" for r in mixed), encoding="utf-8")
         common = ["--model", str(self.model_dir), "--data", str(data), "--device", "cpu", "--no-bf16",
                   "--no-gradient-checkpointing", "--max-length", "256", "--max-prompt", "128", "--truncation", "simpo",
-                  "--lr", "1e-3", "--margin", "zeroparam", "--zp-weight", "none", "--batch-size", "4",
+                  "--lr", "1e-3", "--margin", "zeroparam", "--batch-size", "4",
                   "--checkpoint-every", "0", "--max-steps", "1"]
         train.main(common + ["--output", str(tmp / "stored")])
         train.main(common + ["--no-stored-logprobs", "--output", str(tmp / "forward")])

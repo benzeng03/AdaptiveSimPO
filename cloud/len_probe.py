@@ -69,7 +69,7 @@ def main():
     model.train()
     params = [q for q in model.parameters() if q.requires_grad]
     opt = make_optimizer(params, 0.0, a.fp32_master)
-    cfg = MarginConfig(kind="calibrated")
+    cfg = MarginConfig(kind="fixed", gamma=1.0)
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
     print(f"{torch.cuda.get_device_name(0)}, {total:.1f} GiB, mode {a.mode}, {type(opt).__name__} "
           f"(fp32 master {a.fp32_master}), cap {a.mem_fraction}", flush=True)

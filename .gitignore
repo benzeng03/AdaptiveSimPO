@@ -9,13 +9,16 @@ models/
 papers/
 *.safetensors
 *.tmp
+# packed run directories and data bundles
+*.tgz
+*.tar.gz
 
-# Data: rebuilt by prepare_data.py from the official UltraFeedback parquet files
+# Data: rebuilt by prepare_data.py from the official UltraFeedback parquet files, or generated
+# on-policy (onpolicy/decode.py, annotate.py). Only the two small pilot files are versioned.
 data/ultrafeedback_binarized/
-data/uf_train4096.jsonl
-data/uf_dev500.jsonl
-data/uf_test1486.jsonl
-data/uf_devtest1986.jsonl
+data/uf_*.jsonl
+!data/uf_original_*.jsonl
+data/onpolicy*/
 # Arena-Hard v0.1 questions, downloaded from github.com/lm-sys/arena-hard-auto
 data/arena-hard-v0.1/
 # Public model outputs downloaded from tatsu-lab/alpaca_eval
@@ -24,18 +27,9 @@ data/alpaca_eval_results/
 # HTML renderings of the Markdown files (python render_docs.py)
 *.html
 
-# Figures: the generated page and the scripts that build it are local only
-figures/*
+# Figures and the scripts that draw them are local only
+figures/
 research/*figure*
-# ...except the four figures README embeds
-!figures/png/
-figures/png/*
-!figures/png/simpo/
-figures/png/simpo/*
-!figures/png/simpo/simpo_fig2_length.png
-!figures/png/simpo/simpo_fig3_margin.png
-!figures/png/simpo/simpo_fig7_heatmap.png
-!figures/png/simpo/simpo_fig8_heatmap.png
 
 # Local-only notes and tooling
 AGENTS.md
@@ -55,8 +49,3 @@ presentations/
 .idea/
 Thumbs.db
 .DS_Store
-
-# test set: every test_prefs prompt; on-policy pairs and samples
-data/uf_test2000.jsonl
-data/uf_onpolicy_*
-data/onpolicy/

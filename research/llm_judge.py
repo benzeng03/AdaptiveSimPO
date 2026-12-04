@@ -13,7 +13,7 @@ temporary folder), and each batch result is cached under GEN/llm-judge-<model>-<
 interrupted run resumes.
 
     python research/llm_judge.py outputs/run-C/generations-ae128-seed42-g16 \
-        --variant calibrated --baseline fixed-g2 --model gpt-6.2-sol --effort low
+        --variant zeroparam-sd-inner --baseline fixed-g1 --model gpt-6.2-sol --effort low
 """
 import argparse
 import json

@@ -27,16 +27,8 @@ def load(path):
 
 
 def margin_stats(adapter: Path):
-    """margin_stats.json of an adapter; the mean calibration slope is filled in from
-    metrics.jsonl for adapters trained before it was stored."""
-    s = load(adapter / "margin_stats.json")
-    metrics = adapter / "metrics.jsonl"
-    if "calib_k_mean" not in s and metrics.exists():
-        ks = [json.loads(line).get("calib_k") for line in metrics.read_text(encoding="utf-8").splitlines() if line.strip()]
-        ks = [k for k in ks if k is not None]
-        if ks:
-            s["calib_k_mean"] = sum(ks) / len(ks)
-    return s
+    """margin_stats.json of an adapter."""
+    return load(adapter / "margin_stats.json")
 
 
 def mcnemar(a_correct, b_correct):
@@ -80,16 +72,16 @@ def main(argv=None):
     lines = [f"# Results: {run.name}", "",
              f"Dev-selected fixed baseline: `{baseline}` ({selection.get('rule', '')})", "",
              "## Training and dev", "",
-             "| Variant | Train mean γ | Train γ > 0 | Mean k̂ | Mean grad weight | Grad share on misranked | "
+             "| Variant | Train mean γ | Train γ > 0 | Z0 σ₀ | Mean grad weight | Grad share on misranked | "
              "Dev acc | Dev acc (untied) | Dev logloss |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for n in names:
         s, d = stats.get(n) or {}, dev.get(n, {})
-        lines.append(f"| {n} | {num(s.get('gamma_mean'))} | {pct(s.get('active'))} | {num(s.get('calib_k_mean'), 3)} | "
+        lines.append(f"| {n} | {num(s.get('gamma_mean'))} | {pct(s.get('active'))} | {num(s.get('zp_sigma0'), 4)} | "
                      f"{num(s.get('weight_mean'))} | {pct(s.get('weight_share_misranked'))} | {pct(d.get('accuracy'))} | "
                      f"{pct(d.get('accuracy_untied'))} | {num(d.get('logloss'))} |")
-    lines += ["", "k̂ is the calibration slope of the calibrated margin. Grad weights are sigmoid(γ_i − r_i); "
-              "both are averaged over training steps."]
+    lines += ["", "σ₀ is Z0's gap scale (the starting model's gap SD; its margin γ). Grad weights are "
+              "sigmoid(γ − r_i) (fixed) or sigmoid(1 − r_i/σ₀) (Z0), averaged over training steps."]
 
     if test:
         lines += ["", "## Test pairs (reporting only)", "",

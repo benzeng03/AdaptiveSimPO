@@ -3,9 +3,8 @@
 For each adapter under RUN (and the untrained base model) this reports pairwise
 accuracy (r > 0), accuracy on pairs whose annotation scores are not tied, mean
 log-loss softplus(-r) and the mean reward gap r. r is the reward the adapter was trained on
-(training_args.json "reward": simpo, dpo, dpo-noref, r-dpo or orpo; DPO and R-DPO against the base
-model as reference); the base model is scored with the SimPO reward. Adapters with another reward
-also report accuracy_mean_logp, the accuracy of the length-normalised gap, which is comparable
+(training_args.json "reward": simpo or dpo, DPO against the base model as reference); the base
+model is scored with the SimPO reward. DPO adapters also report accuracy_mean_logp, the accuracy of the length-normalised gap, which is comparable
 across rewards. Writes RUN/<split>_scores.json and RUN/<split>_scores.csv. With --split dev (the
 default) the fixed-margin SimPO adapter with the highest accuracy is selected, ties broken by
 lower log-loss and then smaller gamma, and written to RUN/selection.json. --split test and --split train (the training pairs,
@@ -96,7 +95,7 @@ def main(argv=None):
         if reward in NEEDS_REFERENCE:
             ref_cs, ref_rs, _, _ = table("base", cfg)
             ref = dict(ref_chosen_sum=ref_cs, ref_rejected_sum=ref_rs)
-        gap = reward_gap(reward, cfg["beta"], cs, rs, cl, rl, alpha=cfg.get("rdpo_alpha", 0.0), **ref)
+        gap = reward_gap(reward, cfg["beta"], cs, rs, cl, rl, **ref)
         kind = "base" if name == "base" else "dpo" if cfg.get("loss") == "dpo" else cfg["margin"]
         res = dict(adapter=name, margin=kind, reward=reward,
                    gamma=cfg["gamma"] if kind == "fixed" else None,

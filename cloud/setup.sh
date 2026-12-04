@@ -46,12 +46,15 @@ fi
 
 echo "== Data"
 missing=0
-for f in data/uf_train4096.jsonl data/uf_dev500.jsonl data/uf_test1486.jsonl; do
+for f in data/uf_train4096.jsonl data/uf_test2000.jsonl; do
   [ -f "$f" ] || { echo "missing $f"; missing=1; }
+done
+for f in data/uf_onpolicy_train4096.jsonl data/uf_onpolicy_test2000.jsonl; do
+  [ -f "$f" ] || echo "note: $f missing (bash cloud/onpolicy.sh builds it)"
 done
 [ -f data/arena-hard-v0.1/question.jsonl ] || echo "note: data/arena-hard-v0.1/question.jsonl missing (only needed for --arena)"
 if [ "$missing" = 1 ]; then
-  echo "Upload cloud_data.tgz and extract it in the repository root (cloud/GUIDE.zh.md, step 4)." >&2
+  echo "Put the UltraFeedback Parquet files in data/ultrafeedback_binarized/ and run $PY prepare_data.py." >&2
 fi
 
 echo "== CUDA check"

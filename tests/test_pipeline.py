@@ -40,48 +40,34 @@ class PipelineSmokeTest(unittest.TestCase):
                       "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3"]
             run = tmp / "run"
             train.main(common + ["--margin", "fixed", "--gamma", "0.5", "--output", str(run / "fixed-g0.5")])
-            train.main(common + ["--margin", "calibrated", "--output", str(run / "calibrated")])
-            lg = tmp / "logistic-run" / "calibrated-logistic-ema0.5"
-            train.main(common + ["--k-family", "logistic", "--k-ema", "0.5", "--output", str(lg)])
-            self.assertEqual(json.loads((lg / "margin_stats.json").read_text())["variant"], "calibrated-logistic-ema0.5")
-            self.assertIn("calib_c", json.loads((lg / "metrics.jsonl").read_text().splitlines()[0]))
-            with self.assertRaises(SystemExit):  # the family belongs to the calibrated margin
-                train.main(common + ["--margin", "fixed", "--k-family", "logistic", "--output", str(tmp / "bad")])
+            train.main(common + ["--output", str(run / "zeroparam-sd-inner")])  # Z0 is the default
+            with self.assertRaises(SystemExit):  # removed options are refused
+                train.main(common + ["--margin", "calibrated", "--output", str(tmp / "bad")])
             train.main(common + ["--margin", "fixed", "--gamma", "0.75", "--max-steps", "1",
                                  "--output", str(run / "fixed-g0.75")])
 
-            stats = json.loads((run / "calibrated" / "margin_stats.json").read_text())
+            stats = json.loads((run / "zeroparam-sd-inner" / "margin_stats.json").read_text())
             self.assertEqual(stats["steps"], 2)
-            self.assertEqual(stats["variant"], "calibrated")
+            self.assertEqual(stats["variant"], "zeroparam-sd-inner")
             self.assertIn("weight_share_misranked", stats)
-            self.assertIn("calib_k_mean", stats)
-            lines = (run / "calibrated" / "metrics.jsonl").read_text().splitlines()
+            self.assertGreater(stats["zp_sigma0"], 0)
+            lines = (run / "zeroparam-sd-inner" / "metrics.jsonl").read_text().splitlines()
             self.assertEqual(len(lines), 2)
-            self.assertIn("calib_k", json.loads(lines[1]))
-            self.assertNotIn("calib_k_mean", json.loads((run / "fixed-g0.5" / "margin_stats.json").read_text()))
+            self.assertEqual(json.loads(lines[1])["zp_sigma0"], stats["zp_sigma0"])
+            self.assertNotIn("zp_sigma0", json.loads((run / "fixed-g0.5" / "margin_stats.json").read_text()))
 
             dev = tmp / "dev.jsonl"
             dev.write_text("\n".join(json.dumps(r) for r in data[:4]), encoding="utf-8")
 
-            # Other rewards. DPO: the reference is the model with the adapter disabled, and the fresh
-            # LoRA adapter is a no-op, so the first loss is exactly log 2.
+            # DPO: the reference is the model with the adapter disabled, and the fresh LoRA adapter is a
+            # no-op, so the first loss is exactly log 2.
             rw_run = tmp / "reward-run"
-            for name, extra in (("dpo-fixed-g0", ["--reward", "dpo", "--margin", "fixed", "--gamma", "0"]),
-                                ("dpo-calibrated", ["--reward", "dpo"]),
-                                ("dpo-noref-calibrated", ["--reward", "dpo-noref"]),
-                                ("rdpo-a0.05-fixed-g0", ["--reward", "r-dpo", "--margin", "fixed", "--gamma", "0"]),
-                                ("orpo-l0.1-calibrated", ["--reward", "orpo", "--max-steps", "1"])):
-                train.main(common + extra + ["--output", str(rw_run / name)])
-                stats_ = json.loads((rw_run / name / "margin_stats.json").read_text())
-                self.assertEqual(stats_["variant"], name)
+            train.main(common + ["--reward", "dpo", "--margin", "fixed", "--gamma", "0",
+                                 "--output", str(rw_run / "dpo-fixed-g0")])
+            self.assertEqual(json.loads((rw_run / "dpo-fixed-g0" / "margin_stats.json").read_text())["variant"],
+                             "dpo-fixed-g0")
             first_dpo = json.loads((rw_run / "dpo-fixed-g0" / "metrics.jsonl").read_text().splitlines()[0])
             self.assertAlmostEqual(first_dpo["loss"], math.log(2), places=5)
-            first_cal = json.loads((rw_run / "dpo-calibrated" / "metrics.jsonl").read_text().splitlines()[0])
-            self.assertEqual(first_cal["calib_k"], 0.01)  # all gaps are 0 at the start: k at its lower bound
-            first_rdpo = json.loads((rw_run / "rdpo-a0.05-fixed-g0" / "metrics.jsonl").read_text().splitlines()[0])
-            self.assertNotAlmostEqual(first_rdpo["reward_gap"], 0.0, places=4)  # the length offset alone
-            orpo = json.loads((rw_run / "orpo-l0.1-calibrated" / "metrics.jsonl").read_text().splitlines()[0])
-            self.assertAlmostEqual(orpo["loss"], orpo["nll"] + 0.1 * orpo["pref_loss"], places=5)
             # train.py --eval-data caches the trained model's log-probabilities; score_pairs.py uses
             # them instead of loading the model, with the same result as scoring from scratch
             from adaptive_simpo import evalcache
@@ -115,14 +101,13 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertEqual(full_scores[0]["reward"], "dpo")
             score_pairs.main([str(rw_run), "--split", "test", "--data", str(dev), "--batch-size", "2", "--no-base"])
             rw_scores = {r["adapter"]: r for r in json.loads((rw_run / "test_scores.json").read_text())}
-            self.assertEqual(rw_scores["rdpo-a0.05-fixed-g0"]["reward"], "r-dpo")
-            self.assertEqual(rw_scores["dpo-calibrated"]["margin"], "calibrated")
-            self.assertIn("accuracy_mean_logp", rw_scores["orpo-l0.1-calibrated"])
+            self.assertEqual(rw_scores["dpo-fixed-g0"]["reward"], "dpo")
+            self.assertIn("accuracy_mean_logp", rw_scores["dpo-fixed-g0"])
             self.assertIsNone(score_pairs.select_fixed(list(rw_scores.values())))  # baselines are SimPO only
 
             score_pairs.main([str(run), "--data", str(dev), "--batch-size", "2"])
             scores = json.loads((run / "dev_scores.json").read_text())
-            self.assertEqual([s["adapter"] for s in scores], ["base", "calibrated", "fixed-g0.5", "fixed-g0.75"])
+            self.assertEqual([s["adapter"] for s in scores], ["base", "fixed-g0.5", "fixed-g0.75", "zeroparam-sd-inner"])
             self.assertIn(json.loads((run / "selection.json").read_text())["best_fixed"], ("fixed-g0.5", "fixed-g0.75"))
             score_pairs.main([str(run), "--split", "test", "--data", str(dev), "--batch-size", "2"])
             self.assertTrue((run / "test_scores.json").exists())
@@ -131,7 +116,7 @@ class PipelineSmokeTest(unittest.TestCase):
 
             gen = run / "gen"
             args = ["--model", str(model_dir), "--output", str(gen), "--device", "cpu", "--base",
-                    "--adapter", f"fixed-g0.5={run / 'fixed-g0.5'}", "--adapter", f"calibrated={run / 'calibrated'}",
+                    "--adapter", f"fixed-g0.5={run / 'fixed-g0.5'}", "--adapter", f"zeroparam-sd-inner={run / 'zeroparam-sd-inner'}",
                     "--num-prompts", "3", "--group", "2", "--max-new-tokens", "4"]
             generate.main(args)
             files = sorted(p.name for p in gen.glob("*-*.json"))
@@ -151,7 +136,7 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertEqual(len(list(topk.glob("*-*.json"))), 6)
 
     def test_micro_batch_matches_one_pass(self):
-        """--micro-batch: margins from the whole batch, gradients in chunks = one pass over the batch."""
+        """--micro-batch: gradients summed over chunks = one pass over the batch."""
         from safetensors.torch import load_file
         from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
 
@@ -170,8 +155,8 @@ class PipelineSmokeTest(unittest.TestCase):
             data = (ROOT / "data/uf_original_train.jsonl").read_text(encoding="utf-8").splitlines()[:16]
             train_file = tmp / "train.jsonl"
             train_file.write_text("\n".join(data), encoding="utf-8")
-            for margin in (["--margin", "calibrated"], ["--margin", "calibrated", "--k-ema", "0.5"],
-                           ["--reward", "dpo", "--margin", "calibrated", "--no-lora"]):
+            for margin in (["--margin", "zeroparam"], ["--margin", "fixed", "--gamma", "1"],
+                           ["--reward", "dpo", "--margin", "fixed", "--gamma", "0", "--no-lora"]):
                 common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                           "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "8", "--max-length", "96",
                           "--max-prompt", "48", "--lr", "1e-3", "--checkpoint-every", "0"] + margin
@@ -182,8 +167,8 @@ class PipelineSmokeTest(unittest.TestCase):
                 m2 = [json.loads(l) for l in (two / "metrics.jsonl").read_text().splitlines()]
                 self.assertEqual(len(m1), 2)
                 for a, b in zip(m1, m2):
-                    for key in ("loss", "calib_k", "gamma_mean", "reward_gap"):
-                        # padding widths differ between chunks: float noise, amplified in k when var is tiny
+                    for key in ("loss", "gamma_mean", "reward_gap", "weight_mean"):
+                        # padding widths differ between chunks: float noise
                         self.assertTrue(math.isclose(a[key], b[key], rel_tol=1e-3, abs_tol=1e-4),
                                         f"{margin} {key}: {a[key]} vs {b[key]}")
                 name = "adapter_model.safetensors" if (one / "adapter_model.safetensors").exists() else "model.safetensors"
@@ -192,8 +177,6 @@ class PipelineSmokeTest(unittest.TestCase):
                     torch.testing.assert_close(w1[key], w2[key], rtol=1e-3, atol=1e-4)
                 shutil.rmtree(one)
                 shutil.rmtree(two)
-            with self.assertRaises(SystemExit):
-                train.main(common + ["--micro-batch", "3", "--accumulate", "2", "--output", str(tmp / "bad")])
 
     def test_resume_matches_uninterrupted(self):
         """Kill training mid-run, resume from the checkpoint, and get the same run as without the kill."""
@@ -221,8 +204,8 @@ class PipelineSmokeTest(unittest.TestCase):
             # crosses the epoch boundary, so the resumed run must redraw epoch 1's shuffle).
             common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                       "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "4", "--epochs", "2",
-                      "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3", "--margin", "calibrated",
-                      "--checkpoint-every", "3"]
+                      "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3", "--margin", "fixed",
+                      "--gamma", "1", "--checkpoint-every", "3"]
             train.main(common + ["--output", str(tmp / "full")])
 
             calls = {"n": 0}
@@ -243,10 +226,10 @@ class PipelineSmokeTest(unittest.TestCase):
                 train.main(common + ["--output", str(cut)])
             with self.assertRaises(SystemExit):  # resuming with other settings is refused
                 train.main(common + ["--output", str(cut), "--resume", "--lr", "1e-2"])
-            # a checkpoint written before --k-ema existed has no k_ema key: it counts as the default
+            # a checkpoint written before an option existed lacks its key: it counts as the default
             state_file = cut / "checkpoint" / "state.json"
             state = json.loads(state_file.read_text())
-            del state["args"]["k_ema"]
+            del state["args"]["stored_logprobs"]
             state_file.write_text(json.dumps(state))
             train.main(common + ["--output", str(cut), "--resume"])
 
@@ -262,28 +245,8 @@ class PipelineSmokeTest(unittest.TestCase):
                 torch.testing.assert_close(cut_w[name], value)
             full_stats = json.loads((tmp / "full" / "margin_stats.json").read_text())
             cut_stats = json.loads((cut / "margin_stats.json").read_text())
-            for key in ("steps", "pairs_seen", "gamma_mean", "calib_k_mean", "weight_share_misranked"):
+            for key in ("steps", "pairs_seen", "gamma_mean", "weight_mean", "weight_share_misranked"):
                 self.assertAlmostEqual(full_stats[key], cut_stats[key], places=5)
-
-            # --k-ema: the moving averages are carried by the checkpoint, so k matches step by step.
-            ema_args = common + ["--k-ema", "0.8"]
-            train.main(ema_args + ["--output", str(tmp / "ema-full")])
-            calls["n"] = 0
-            with mock.patch.object(train, "batch_logp_sums", dies_at_step_8), self.assertRaises(KeyboardInterrupt):
-                train.main(ema_args + ["--output", str(tmp / "ema-cut")])
-            with self.assertRaises(SystemExit):  # the decay cannot change on resume
-                train.main(common + ["--k-ema", "0.5", "--output", str(tmp / "ema-cut"), "--resume"])
-            train.main(ema_args + ["--output", str(tmp / "ema-cut"), "--resume"])
-            ema_full = [json.loads(l) for l in (tmp / "ema-full" / "metrics.jsonl").read_text().splitlines()]
-            ema_cut = [json.loads(l) for l in (tmp / "ema-cut" / "metrics.jsonl").read_text().splitlines()]
-            self.assertEqual(len(ema_cut), 8)
-            for a, b in zip(ema_full, ema_cut):
-                self.assertAlmostEqual(a["calib_k"], b["calib_k"], places=6)
-                self.assertAlmostEqual(a["loss"], b["loss"], places=5)
-            per_batch = [r["calib_k"] for r in full_log]
-            self.assertNotEqual([round(r["calib_k"], 6) for r in ema_full][1:], [round(k, 6) for k in per_batch][1:])
-            self.assertEqual(json.loads((tmp / "ema-full" / "margin_stats.json").read_text())["variant"],
-                             "calibrated-ema0.8")
 
             # Killed before the first checkpoint: --resume starts over in the same directory.
             early = tmp / "early"

@@ -7,7 +7,7 @@ prompt are excluded. Completed groups are cached as OUT/<group>-<name>.json and
 reused on rerun.
 
     python generate.py --output outputs/run/generations \
-        --adapter fixed-g2=outputs/run/fixed-g2 --adapter calibrated=outputs/run/calibrated [--base]
+        --adapter fixed-g2=outputs/run/fixed-g2 --adapter zeroparam-sd-inner=outputs/run/zeroparam-sd-inner [--base]
 """
 import argparse
 import json

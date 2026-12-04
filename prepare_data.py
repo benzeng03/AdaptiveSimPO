@@ -8,6 +8,11 @@ a fixed seed:
     dev    <- test_prefs   (default 500 pairs; selects the fixed-margin baseline)
     test   <- test_prefs   (every remaining eligible pair; reporting only)
 
+It also writes uf_test2000.jsonl, every test_prefs row as is: the test set of the reported
+experiments (its prompts are the on-policy test prompts, cloud/onpolicy.sh), while the training
+prompts of uf_train4096.jsonl are the on-policy training prompts. dev and test are the earlier
+off-policy evaluation split of the same test_prefs pairs.
+
 No prompt appears in more than one split. Pairs with an empty or identical chosen and
 rejected answer are skipped. Each JSONL row is
 {"prompt", "chosen", "rejected", "score_chosen", "score_rejected"}, where chosen and
@@ -116,6 +121,12 @@ def main(argv=None):
         write_jsonl(path, rows, args.overwrite)
         ties = sum(r["score_chosen"] == r["score_rejected"] for r in rows)
         print(f"[data] {name}: {len(rows)} pairs ({ties} score ties) -> {path}")
+    # The test set of the reported experiments: every test_prefs row as is (its prompts are the
+    # on-policy test prompts, cloud/onpolicy.sh); none of them is a training prompt.
+    assert not prompts[0] & {r["prompt"] for r in test_off}
+    path = args.out_dir / f"uf_test{len(test_off)}.jsonl"
+    write_jsonl(path, test_off, args.overwrite)
+    print(f"[data] test set: every test_prefs row, {len(test_off)} prompts -> {path}")
 
 
 if __name__ == "__main__":
