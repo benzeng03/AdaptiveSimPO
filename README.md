@@ -107,11 +107,15 @@ At a learning rate of $5\times10^{-5}$, Z0 ranked 64.56% of the test pairs corre
 | AlpacaEval (804 judged) | 449 / 72 / 283 | **60.3%** | 57.0%–63.5% | 91.7% |
 | Arena-Hard (500) | 266 / 52 / 182 | **58.4%** | 54.2%–62.4% | 89.6% |
 
-![Qwen3-4B training dynamics](assets/training_4b.png)
+![Training curves](assets/training.png)
 
-Qwen3-4B at a learning rate of $5\times10^{-5}$. Left: batch mean $\Delta/\sigma_0$ during training, with each method's target (dashed). Middle: batch accuracy. Right: density of test gaps $\Delta/\sigma_0$, truncated to $[-5,10]$.
+Training curves on Qwen3-0.6B (learning rate $3\times10^{-5}$, top) and Qwen3-4B ($5\times10^{-5}$, bottom). Left: batch mean $\Delta/\sigma_0$, with each method's target (dashed; SimPO's $\gamma/\beta=0.5$ is $2.5\sigma_0$ on 0.6B and $6.6\sigma_0$ on 4B). Middle: batch accuracy. Right: mean gradient weight. On 0.6B the SimPO curve is $\beta=2$, $\gamma=1$, the best setting of the $\beta=2$ stage; the training log of $\beta=5$, $\gamma=2.5$ was not kept.
 
-During training the two methods ranked similar fractions of each batch correctly, but SimPO kept pushing the batch mean gap toward its target of $6.6\sigma_0$, while Z0 leveled off near its target of one $\sigma_0$. A larger target keeps rewarding pairs that are already well separated, so SimPO pushed its gaps further apart and ranked more test pairs correctly. Separating responses this far, however, can fit the preference labels at the expense of answer quality, consistent with the judge's preference for Z0. Z0's target of one initial standard deviation instead acts as a conservative estimate of how far the gaps need to separate, set from the starting model's gap distribution rather than by searching over fine-tuning runs.
+![Test-gap densities](assets/test_gaps.png)
+
+Density of the test gaps $\Delta/\sigma_0$, truncated to $[-5,15]$, for the starting model, the SimPO comparator and Z0. The standard deviation of the test gaps is $6.5\sigma_0$ for SimPO and $5.2\sigma_0$ for Z0 on 0.6B, and $12.5\sigma_0$ and $3.7\sigma_0$ on 4B.
+
+On Qwen3-0.6B the batch mean gaps of Z0 and SimPO moved almost together, while Z0's gradient weights fell lower. On Qwen3-4B the two methods ranked similar fractions of each batch correctly, but SimPO kept pushing the batch mean gap toward its target of $6.6\sigma_0$, while Z0 leveled off near its target of one $\sigma_0$. A larger target keeps rewarding pairs that are already well separated, so SimPO pushed its gaps further apart and ranked more test pairs correctly. Separating responses this far, however, can fit the preference labels at the expense of answer quality, consistent with the judge's preference for Z0. Z0's target of one initial standard deviation instead acts as a conservative estimate of how far the gaps need to separate, set from the starting model's gap distribution rather than by searching over fine-tuning runs.
 
 ![Generation outcomes](assets/generation_wtl.png)
 
