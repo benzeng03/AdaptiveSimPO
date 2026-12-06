@@ -1,68 +1,66 @@
 #!/usr/bin/env bash
 # Train, score and generate on a Linux GPU machine.
 # GPT judging uses the local Codex app, so it is not run here: download the run directory
-# (the script packs it as outputs/<run>.tar.gz) and judge locally (cloud/GUIDE.zh.md, step 9).
+# (the script packs it as outputs/<run>.tar.gz) and judge locally (cloud/GUIDE.zh.md).
 #
-#   bash cloud/run.sh                                     # fixed:1 + Z0, 384 tokens
-#   bash cloud/run.sh --variants "fixed:1 zeroparam" --simpo-length --alpaca 805 --arena 500
-#   bash cloud/run.sh --full --lr "3e-7 1e-6 3e-6 1e-5" ...  # full fine-tuning, every variant at 4 lrs
-#   bash cloud/run.sh --run-dir outputs/run-X --skip-train --alpaca 805   # reuse trained models
+#   bash cloud/run.sh                                     # SimPO beta=2 gamma=1 and Z0, the reported setup
+#   bash cloud/run.sh --beta 5 --variants "fixed:2.5"     # SimPO at another beta
+#   bash cloud/run.sh --lr "1e-5 2e-5 3e-5" --variants "fixed:0.5 fixed:1 fixed:1.5"   # every variant at 3 lrs
+#   bash cloud/run.sh --run-dir outputs/run-X --skip-train   # reuse trained models
 #   bash cloud/run.sh ... --shutdown                      # power the VM off at the end
 #   bash cloud/run.sh --run-dir outputs/run-X <same options>   # resume after an interruption
 #
 # Options (defaults = the reported setup):
-#   --variants "SPEC ..."   space-separated fixed:<gamma> | zeroparam | dpo-fixed:<gamma>      ["fixed:1 zeroparam"]
-#                           (zeroparam = Z0, named zeroparam-sd-inner; dpo-fixed:<gamma> = --reward dpo with beta
-#                            --dpo-beta, named dpo-fixed-g<gamma>; fixed uses --beta)
+#   --variants "SPEC ..."   space-separated fixed:<gamma> | zeroparam                    ["fixed:1 zeroparam"]
+#                           (zeroparam = Z0, named zeroparam-sd-inner; fixed uses --beta)
 #   --lr "LR ..."           one or more learning rates; with several, every variant is trained at each
-#                           and named <variant>-lr<LR>, e.g. fixed-g2-lr1e-05            [1e-4]
-#   --full                  full fine-tuning instead of LoRA (fp32 master weights, see train.py)
-#   --fp32-master MODE      full fine-tuning: cpu (master weights + Adam moments in RAM, ~1 s/step slower) | gpu (peak 20.8 of 22 GiB on an L4)  [cpu]
-#   --run-dir DIR           [outputs/run-<full->bs<B>-lr<LR|grid>-ep<E>-seed<S>-L<len>-<time>]
-#   --epochs --batch-size --seed --beta --dpo-beta          [1, 16, 42, 2, 0.1]
+#                           and named <variant>-lr<LR>, e.g. fixed-g1-lr1e-05              [3e-5]
+#   --lora                  LoRA adapters instead of full fine-tuning (fp32 master weights, see train.py)
+#   --fp32-master MODE      full fine-tuning: cpu (master weights + Adam moments in RAM) | gpu  [cpu]
+#   --run-dir DIR           [outputs/run-<full->bs<B>-lr<LR|grid>-ep<E>-seed<S>-L<len>[-simpo]-<time>]
+#   --epochs --batch-size --seed --beta                     [1, 128, 42, 2]
 #   --attn IMPL --no-grad-ckpt   attention kernel for training (e.g. flash_attention_2) [transformers default];
 #                           train without gradient checkpointing [on]
-#   --schedule MODE         constant | cosine (SimPO: linear warmup over the first 10% of updates, then cosine decay, grad-norm clip 1)  [constant]
-#   --max-length N --max-prompt N                           [384, 192]
+#   --schedule MODE         cosine (10% linear warm-up, cosine decay, grad-norm clip 1) | constant  [cosine]
+#   --max-length N --max-prompt N --truncation MODE         [1024, 512, simpo]
+#                           simpo: cut only pairs longer than --max-length, as SimPO; always: cut every prompt
 #   --no-length-limit       same as --max-length 8192 --max-prompt 4096 (longer than every pair)
-#   --truncation MODE       always (cut every prompt to --max-prompt) | simpo (cut only pairs over --max-length, as SimPO)  [always]
-#   --simpo-length          SimPO's Mistral-7B-Base setting: --max-length 1024 --max-prompt 512 --truncation simpo
-#   --alpaca N              AlpacaEval prompts to generate, 0 = none; 805 = full set   [128]
-#   --arena N               Arena-Hard v0.1 prompts, 0 = none; 500 = full set          [0]
-#   --group N --max-new-tokens N                            [16, 4096]
-#   --temperature T --top-p P --top-k K                     generation sampling [0.9, 1, 0 = off]; other values add -t<T>-p<P>-k<K> to the directory
-#   --baseline NAME         fixed variant to generate against [best fixed on dev+test]
+#   --alpaca N              AlpacaEval prompts to generate, 0 = none; 805 = full set   [805]
+#   --arena N               Arena-Hard v0.1 prompts, 0 = none; 500 = full set          [500]
+#   --group N --max-new-tokens N                            [16, 2048]
+#   --temperature T --top-p P --top-k K                     generation sampling [0.7, 0.8, 20]
+#   --baseline NAME         fixed variant to generate against [the best fixed variant on the test set]
 #   --checkpoint-every N    training checkpoint interval in steps (a rerun resumes from it) [32]
 #   --skip-train --skip-gen --shutdown
-#   --train-data --dev-data --test-data FILE                [data/uf_train4096 / uf_dev500 / uf_test1486]
-#                           --dev-data none: no dev split; models are scored and selected on the test set only
-# Generation: the baseline and Z0 (with several lrs, the Z0 model with the best dev+test accuracy). Full-model weights stay on the VM: the packed archive leaves them out.
+#   --train-data --test-data FILE   [data/uf_onpolicy_train4096 / uf_onpolicy_test2000; cloud/onpolicy.sh]
+#   --dev-data FILE         optional development pairs, scored and prepended to the test scores [none]
+# Generation: the baseline and Z0 (with several lrs, the Z0 model with the best test accuracy). Full-model weights stay on the VM: the packed archive leaves them out.
 # Env: PY (interpreter, default .venv/bin/python), EXTRA_TRAIN_ARGS (e.g. "--max-steps 2" for a smoke test).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="${PY:-.venv/bin/python}"
 
 VARIANTS="fixed:1 zeroparam"
-RUN_DIR=""; LRS=0.0001; EPOCHS=1; BS=16; SEED=42; BETA=2; DPO_BETA=0.1; FULL=0; MASTER=cpu; SCHEDULE=constant
-TEMP=0.9; TOP_P=1; TOP_K=0; ATTN=""; GRAD_CKPT=1
-MAX_LEN=384; MAX_PROMPT=192; TRUNC=always
-ALPACA=128; ARENA=0; GROUP=16; MAX_NEW=4096; BASELINE=""; CKPT_EVERY=32
+RUN_DIR=""; LRS=3e-5; EPOCHS=1; BS=128; SEED=42; BETA=2; FULL=1; MASTER=cpu; SCHEDULE=cosine
+TEMP=0.7; TOP_P=0.8; TOP_K=20; ATTN=""; GRAD_CKPT=1
+MAX_LEN=1024; MAX_PROMPT=512; TRUNC=simpo
+ALPACA=805; ARENA=500; GROUP=16; MAX_NEW=2048; BASELINE=""; CKPT_EVERY=32
 SKIP_TRAIN=0; SKIP_GEN=0; SHUTDOWN=0
-TRAIN_DATA=data/uf_train4096.jsonl; DEV_DATA=data/uf_dev500.jsonl; TEST_DATA=data/uf_test1486.jsonl
+TRAIN_DATA=data/uf_onpolicy_train4096.jsonl; DEV_DATA=none; TEST_DATA=data/uf_onpolicy_test2000.jsonl
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --variants) VARIANTS="$2"; shift ;;
     --run-dir) RUN_DIR="$2"; shift ;;
     --lr) LRS="$2"; shift ;;
     --full) FULL=1 ;;
+    --lora) FULL=0 ;;
     --fp32-master) MASTER="$2"; shift ;;
     --epochs) EPOCHS="$2"; shift ;;
     --batch-size) BS="$2"; shift ;;
     --seed) SEED="$2"; shift ;;
     --beta) BETA="$2"; shift ;;
-    --dpo-beta) DPO_BETA="$2"; shift ;;
     --schedule) SCHEDULE="$2"; shift ;;
     --attn) ATTN="$2"; shift ;;
     --no-grad-ckpt) GRAD_CKPT=0 ;;
@@ -73,7 +71,6 @@ while [ $# -gt 0 ]; do
     --max-prompt) MAX_PROMPT="$2"; shift ;;
     --no-length-limit) MAX_LEN=8192; MAX_PROMPT=4096 ;;
     --truncation) TRUNC="$2"; shift ;;
-    --simpo-length) MAX_LEN=1024; MAX_PROMPT=512; TRUNC=simpo ;;
     --alpaca) ALPACA="$2"; shift ;;
     --arena) ARENA="$2"; shift ;;
     --group) GROUP="$2"; shift ;;
@@ -101,7 +98,7 @@ case "$SCHEDULE" in constant|cosine) ;; *) echo "--schedule must be constant or 
 [ -x "$PY" ] || [ -f "$PY" ] || { echo "missing interpreter $PY (run cloud/setup.sh)" >&2; exit 1; }
 [ "$DEV_DATA" = none ] && DEV_DATA=""
 for f in "$TRAIN_DATA" ${DEV_DATA:+"$DEV_DATA"} "$TEST_DATA"; do
-  [ -f "$f" ] || { echo "missing data file $f (cloud/GUIDE.zh.md, step 4)" >&2; exit 1; }
+  [ -f "$f" ] || { echo "missing data file $f (bash cloud/onpolicy.sh builds the on-policy pairs)" >&2; exit 1; }
 done
 ARENA_DATA=data/arena-hard-v0.1/question.jsonl
 if [ "$ARENA" -gt 0 ] && [ "$SKIP_GEN" = 0 ] && [ ! -f "$ARENA_DATA" ]; then
@@ -118,30 +115,28 @@ fi
 mkdir -p "$RUN_DIR"
 exec > >(tee -a "$RUN_DIR/run.log") 2>&1
 
-# train.py names a DPO variant dpo-<margin>, with -b<beta> when beta is not its default 0.1
-dpo_tag() { [ "$(printf '%g' "$DPO_BETA")" = 0.1 ] || printf -- '-b%g' "$DPO_BETA"; }
+# train.py names fixed SimPO at another beta simpo-b<beta>-fixed-g<gamma>
+btag() { [ "$(printf '%g' "$BETA")" = 2 ] || printf -- 'simpo-b%g-' "$BETA"; }
 names=(); train_args=()
 for lr in "${lrs[@]}"; do
   suffix=""; [ ${#lrs[@]} -gt 1 ] && suffix="-lr$(printf '%g' "$lr")"
   for spec in $VARIANTS; do
     case "$spec" in
-      fixed:*) g=$(printf '%g' "${spec#fixed:}"); names+=("fixed-g$g$suffix")
+      fixed:*) g=$(printf '%g' "${spec#fixed:}"); names+=("$(btag)fixed-g$g$suffix")
                train_args+=("--lr $lr --beta $BETA --margin fixed --gamma $g") ;;
-      dpo-fixed:*) g=$(printf '%g' "${spec#dpo-fixed:}"); names+=("dpo$(dpo_tag)-fixed-g$g$suffix")
-               train_args+=("--lr $lr --reward dpo --beta $DPO_BETA --margin fixed --gamma $g") ;;
       zeroparam|zeroparam-sd-inner)   # no --beta: Z0's gap is the plain mean log-prob difference (beta cancels)
                names+=("zeroparam-sd-inner$suffix"); train_args+=("--lr $lr --margin zeroparam") ;;
-      *) echo "unknown variant $spec (use fixed:<gamma>, zeroparam or dpo-fixed:<gamma>)" >&2; exit 2 ;;
+      *) echo "unknown variant $spec (use fixed:<gamma> or zeroparam)" >&2; exit 2 ;;
     esac
   done
 done
-model_args=""
+model_args="--lora"
 [ "$FULL" = 1 ] && model_args="--no-lora --fp32-master $MASTER"
 [ -n "$ATTN" ] && model_args="$model_args --attn-implementation $ATTN"
 [ "$GRAD_CKPT" = 0 ] && model_args="$model_args --no-gradient-checkpointing"
 echo "[run] $(date '+%F %T')  run dir $RUN_DIR"
 echo "[run] ${#names[@]} variants ${names[*]}"
-echo "[run] $([ "$FULL" = 1 ] && echo "full fine-tuning (fp32 masters on $MASTER)" || echo LoRA) | lr ${lrs[*]}, epochs $EPOCHS, batch $BS, seed $SEED, beta $BETA (dpo $DPO_BETA), schedule $SCHEDULE, attention ${ATTN:-default}, gradient checkpointing $([ "$GRAD_CKPT" = 1 ] && echo on || echo off), max length $MAX_LEN, max prompt $MAX_PROMPT, truncation $TRUNC"
+echo "[run] $([ "$FULL" = 1 ] && echo "full fine-tuning (fp32 masters on $MASTER)" || echo LoRA) | lr ${lrs[*]}, epochs $EPOCHS, batch $BS, seed $SEED, beta $BETA, schedule $SCHEDULE, attention ${ATTN:-default}, gradient checkpointing $([ "$GRAD_CKPT" = 1 ] && echo on || echo off), max length $MAX_LEN, max prompt $MAX_PROMPT, truncation $TRUNC"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 "$PY" -c "import torch; assert torch.cuda.is_available(), 'CUDA not available'; print('[run] torch', torch.__version__, torch.cuda.get_device_name(0))"
 
@@ -168,19 +163,18 @@ fi
 "$PY" -u summarize.py "$RUN_DIR"
 
 gen_names=()
-fixed=(); for n in "${names[@]}"; do [[ $n == fixed-g* ]] && fixed+=("$n"); done
+fixed=(); for n in "${names[@]}"; do [[ $n == *fixed-g* ]] && fixed+=("$n"); done
 z0=(); for n in "${names[@]}"; do [[ $n == zeroparam* ]] && z0+=("$n"); done
 if [ ${#fixed[@]} -gt 0 ]; then
-  # "test" in reports = dev + test merged (1986 pairs), or the test set alone with --dev-data none;
-  # the fixed baseline is the best one there.
-  DEVTEST="$RUN_DIR/devtest1986_scores.json"; [ -n "$DEV_DATA" ] || DEVTEST="$RUN_DIR/testset_scores.json"
+  # the fixed baseline is the best one on the test set (with --dev-data, on dev + test merged)
+  DEVTEST="$RUN_DIR/testset_scores.json"; [ -n "$DEV_DATA" ] && DEVTEST="$RUN_DIR/devtest_scores.json"
   "$PY" research/devtest_scores.py "$RUN_DIR" --baseline "${fixed[0]}" --dev-data "${DEV_DATA:-none}" \
     --test-data "$TEST_DATA" --out "$DEVTEST" > /dev/null
   read -r best best_z0 < <("$PY" - "$DEVTEST" <<'EOF'
 import json, re, sys
 rows = json.load(open(sys.argv[1]))["results"]
-gamma = lambda n: float(re.match(r"fixed-g([0-9.]+)", n).group(1))
-fixed = sorted((r for r in rows if r["adapter"].startswith("fixed-g")),
+gamma = lambda n: float(re.search(r"fixed-g([0-9.]+)", n).group(1))
+fixed = sorted((r for r in rows if "fixed-g" in r["adapter"]),
                key=lambda r: (-r["correct"], gamma(r["adapter"]), r["adapter"]))
 z0 = sorted((r for r in rows if r["adapter"].startswith("zeroparam")),
             key=lambda r: (-r["correct"], r["adapter"]))
@@ -202,7 +196,7 @@ if [ "$SKIP_GEN" = 0 ] && [ ${#gen_names[@]} -gt 0 ] && { [ "$ALPACA" -gt 0 ] ||
   gen=(); for n in "${gen_names[@]}"; do gen+=(--adapter "$n=$RUN_DIR/$n"); done
   tag=""; [ "$GROUP" != 8 ] && tag="-g$GROUP"
   sampling="-t$(printf '%g' "$TEMP")-p$(printf '%g' "$TOP_P")-k$TOP_K"
-  [ "$sampling" = "-t0.9-p1-k0" ] || tag="$tag$sampling"   # the default keeps the old directory names
+  [ "$sampling" = "-t0.9-p1-k0" ] || tag="$tag$sampling"   # 0.9 / 1 / 0 keeps the names of the earliest runs
   common=(--train-data "$TRAIN_DATA" --seed "$SEED" --group "$GROUP" --max-new-tokens "$MAX_NEW"
           --temperature "$TEMP" --top-p "$TOP_P" --top-k "$TOP_K")
   if [ "$ALPACA" -gt 0 ]; then

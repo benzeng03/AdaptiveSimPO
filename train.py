@@ -1,15 +1,13 @@
 """Train one preference-optimisation policy on JSONL pairs: Z0 (--margin zeroparam, the default) or
-fixed-margin SimPO (--margin fixed --gamma G) on the SimPO reward, or DPO (--reward dpo --margin fixed
---gamma 0). See adaptive_simpo/margins.py and rewards.py.
+fixed-margin SimPO (--margin fixed --gamma G --beta B), both on the SimPO reward gap. See
+adaptive_simpo/margins.py and rewards.py. The defaults are the reported setup: full fine-tuning
+with fp32 master weights, batches of 128 pairs in micro-batches of 16, learning rate 3e-5 with 10%
+warm-up and cosine decay, gradient-norm clipping at 1, SimPO's 1024/512 truncation.
 
 Z0 needs the starting model's gap scale sigma0: the SD of its reward gaps over the training pairs,
 computed once before training (and kept in OUTPUT/zp_base.pt). On-policy pairs that carry the
 log-probabilities stored when they were sampled (onpolicy/decode.py -> annotate.py) take their gap
 from those where the training encoding reproduces the sampled tokens; the others get a forward pass.
-
-DPO uses summed log-probabilities and the frozen starting model as reference: with LoRA the
-reference is the same model with the adapter disabled; with full fine-tuning a frozen copy is kept
-on the device.
 
 Every variant shares the model, data, shuffling order, LoRA initialisation and optimiser settings
 for a given --seed, so only the loss differs.
@@ -32,7 +30,7 @@ from torch.utils.data import DataLoader
 from adaptive_simpo import evalcache
 from adaptive_simpo.margins import KINDS, MarginConfig, margin_loss, pair_losses
 from adaptive_simpo.modeling import TRUNCATIONS, batch_logp_sums, read_jsonl, stored_logp_sums
-from adaptive_simpo.rewards import DEFAULT_BETA, NEEDS_REFERENCE, REWARDS, reward_gap
+from adaptive_simpo.rewards import reward_gap
 from adaptive_simpo.optim import MasterAdamW, make_optimizer
 
 HERE = Path(__file__).resolve().parent
@@ -42,37 +40,35 @@ MAD_TO_SD = 1.4826  # MAD of a normal sample times this estimates its SD (report
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", default=str(HERE / "models/Qwen3-0.6B"))
-    p.add_argument("--data", default=str(HERE / "data/uf_train4096.jsonl"))
+    p.add_argument("--data", default=str(HERE / "data/uf_onpolicy_train4096.jsonl"))
     p.add_argument("--output", required=True)
-    p.add_argument("--reward", choices=REWARDS, default="simpo",
-                   help="reward gap the loss acts on (adaptive_simpo/rewards.py)")
     p.add_argument("--margin", choices=KINDS, default="zeroparam",
                    help="zeroparam (Z0): softplus(1 - r / sigma0) with sigma0 the starting model's gap SD; "
                         "fixed: softplus(gamma - r) (SimPO)")
-    p.add_argument("--gamma", type=float, default=0.5, help="--margin fixed: the margin (reward units)")
+    p.add_argument("--gamma", type=float, default=1.0, help="--margin fixed: the margin (reward units)")
     p.add_argument("--stored-logprobs", action=argparse.BooleanOptionalAction, default=True,
                    help="Z0: take the base gaps from the log-probabilities stored with on-policy answers where "
                         "the training encoding reproduces the sampled tokens, and run the base forward pass "
                         "only on the other pairs; --no-stored-logprobs: forward on all")
     p.add_argument("--beta", type=float, default=None,
-                   help="reward scale; default 2.0 for simpo, 0.1 for dpo, and 1.0 for --margin zeroparam "
+                   help="reward scale; default 2.0 for --margin fixed and 1.0 for --margin zeroparam "
                         "(r = plain mean log-prob difference; beta cancels in r / sigma0)")
     p.add_argument("--epochs", type=int, default=1)
-    p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--micro-batch", type=int, default=0,
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--micro-batch", type=int, default=16,
                    help="forward/backward each batch in micro-batches of this size (one optimiser update "
                         "per batch, same gradient); 0 = the whole batch at once")
-    p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--schedule", choices=("constant", "cosine"), default="constant",
+    p.add_argument("--lr", type=float, default=3e-5)
+    p.add_argument("--schedule", choices=("constant", "cosine"), default="cosine",
                    help="cosine: 10%% warmup, cosine decay, grad-norm clip 1 (SimPO recipe)")
-    p.add_argument("--max-length", type=int, default=384)
-    p.add_argument("--max-prompt", type=int, default=192)
-    p.add_argument("--truncation", choices=TRUNCATIONS, default="always",
+    p.add_argument("--max-length", type=int, default=1024)
+    p.add_argument("--max-prompt", type=int, default=512)
+    p.add_argument("--truncation", choices=TRUNCATIONS, default="simpo",
                    help="always: cut every prompt to --max-prompt; simpo: cut only pairs longer than "
                         "--max-length, as SimPO/TRL do (see modeling.encode_pair)")
     p.add_argument("--no-chat-prompt", dest="chat_prompt", action="store_false")
-    p.add_argument("--lora", action=argparse.BooleanOptionalAction, default=True,
-                   help="--no-lora trains every weight (full fine-tuning)")
+    p.add_argument("--lora", action=argparse.BooleanOptionalAction, default=False,
+                   help="train LoRA adapters (r=--lora-r on q/v) instead of every weight")
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
@@ -97,18 +93,15 @@ def build_parser():
 
 
 def default_beta(args):
-    """The reward's default beta; 1 for Z0, whose gap is the plain mean log-probability difference
-    (it divides the gap by its own scale sigma0, so beta cancels: r / sigma0 is the same for every beta)."""
-    return 1.0 if args.margin == "zeroparam" else DEFAULT_BETA[args.reward]
+    """2 for fixed SimPO; 1 for Z0, whose gap is the plain mean log-probability difference (it divides
+    the gap by its own scale sigma0, so beta cancels: r / sigma0 is the same for every beta)."""
+    return 1.0 if args.margin == "zeroparam" else 2.0
 
 
 def variant_name(args, cfg):
-    """fixed-g2 / zeroparam-sd-inner for SimPO at the default beta; otherwise <reward>[-b<beta>]-<margin>
-    (e.g. dpo-fixed-g0, simpo-b5-fixed-g2.5)."""
-    if args.reward == "simpo" and args.beta == default_beta(args):
-        return cfg.name
-    tag = args.reward + (f"-b{args.beta:g}" if args.beta != default_beta(args) else "")
-    return f"{tag}-{cfg.name}"
+    """fixed-g2 / zeroparam-sd-inner at the default beta; otherwise simpo-b<beta>-<margin>
+    (e.g. simpo-b5-fixed-g2.5)."""
+    return cfg.name if args.beta == default_beta(args) else f"simpo-b{args.beta:g}-{cfg.name}"
 
 
 def base_gap_scale(model, rows, encode, batch_size, args):
@@ -136,7 +129,7 @@ def base_gap_scale(model, rows, encode, batch_size, args):
             out = batch_logp_sums(model, [rows[i] for i in idx], **encode)
             sums[idx] = torch.stack([t.double().cpu() for t in out], 1)
     cs, rs, cl, rl = sums.unbind(1)
-    r = reward_gap(args.reward, args.beta, cs, rs, cl, rl).double()
+    r = reward_gap(args.beta, cs, rs, cl, rl).double()
     med = r.median()
     mad = (r - med).abs().median().item()
     return dict(sd=r.std(correction=0).item(), median=med.item(), mad=mad, mad_sd=MAD_TO_SD * mad, n=r.numel(),
@@ -203,8 +196,6 @@ def main(argv=None):
         cfg = MarginConfig(kind=args.margin, gamma=args.gamma)
     except ValueError as err:
         parser.error(str(err))
-    if cfg.kind == "zeroparam" and args.reward in NEEDS_REFERENCE:
-        parser.error("zeroparam is reference-free: with a reference every base gap is 0, so sigma0 is undefined")
     if args.checkpoint_every < 0:
         parser.error("checkpoint-every must be >= 0")
     variant = variant_name(args, cfg)
@@ -237,10 +228,6 @@ def main(argv=None):
     if args.attn_implementation:
         load["attn_implementation"] = args.attn_implementation
     model = AutoModelForCausalLM.from_pretrained(args.model, **load).to(args.device)
-    reference = None  # frozen starting model for DPO under full fine-tuning
-    if args.reward in NEEDS_REFERENCE and not args.lora:
-        reference = AutoModelForCausalLM.from_pretrained(args.model, **load).to(args.device).eval()
-        reference.requires_grad_(False)
     if args.lora:
         from peft import LoraConfig, get_peft_model
         model = get_peft_model(model, LoraConfig(
@@ -268,7 +255,7 @@ def main(argv=None):
     sigma0, zp_base = None, None  # Z0: the starting model's gap SD, frozen for the whole run
     if cfg.kind == "zeroparam":
         zp_file = output / "zp_base.pt"
-        key = dict(sha256=evalcache.file_sha256(args.data), reward=args.reward, beta=args.beta,
+        key = dict(sha256=evalcache.file_sha256(args.data), reward="simpo", beta=args.beta,
                    encoding=[args.max_length, args.max_prompt, args.chat_prompt, args.truncation])
         if ckpt is not None:
             if not zp_file.exists():
@@ -303,16 +290,7 @@ def main(argv=None):
               flush=True)
 
     def chunk_gaps(chunk):
-        ref = {}
-        if args.reward in NEEDS_REFERENCE:
-            with torch.no_grad():
-                if reference is not None:
-                    ref_cs, ref_rs, _, _ = batch_logp_sums(reference, chunk, **encode)
-                else:
-                    with model.disable_adapter():
-                        ref_cs, ref_rs, _, _ = batch_logp_sums(model, chunk, **encode)
-            ref = dict(ref_chosen_sum=ref_cs, ref_rejected_sum=ref_rs)
-        return reward_gap(args.reward, args.beta, *batch_logp_sums(model, chunk, **encode), **ref)
+        return reward_gap(args.beta, *batch_logp_sums(model, chunk, **encode))
 
     log = metrics.open("a" if ckpt is not None else "w", encoding="utf-8")
     try:
@@ -384,7 +362,7 @@ def main(argv=None):
                     for i in range(0, len(eval_rows), eval_bs)]
             evalcache.save(output, path, enc, [torch.cat(col) for col in zip(*parts)])
             print(f"[train] scored {len(eval_rows)} pairs of {path} ({time.time() - started:.0f} s)", flush=True)
-    summary = dict(variant=variant, reward=args.reward, beta=args.beta, margin=cfg.to_dict(), steps=step,
+    summary = dict(variant=variant, beta=args.beta, margin=cfg.to_dict(), steps=step,
                    pairs_seen=totals["n"], seconds=round(elapsed + time.time() - start, 1),
                    gamma_mean=totals["gamma"] / totals["n"], active=totals["active"] / totals["n"])
     if totals["steps"]:

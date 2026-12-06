@@ -1,4 +1,7 @@
-"""CPU smoke test: train -> dev/test scoring -> summary -> generation with a tiny random Qwen3."""
+"""CPU smoke test: train -> dev/test scoring -> summary -> generation with a tiny random Qwen3.
+
+The tests pin LoRA, a constant schedule, "always" truncation and one pass per batch (OLD_SETUP), which
+keeps the tiny runs fast and the expected numbers simple; the defaults are the reported setup."""
 import json
 import math
 import shutil
@@ -10,6 +13,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKENIZER = ROOT / "models/Qwen3-0.6B"
+OLD_SETUP = ["--lora", "--schedule", "constant", "--truncation", "always", "--micro-batch", "0"]
 
 
 @unittest.skipUnless((TOKENIZER / "tokenizer.json").exists(), "needs the Qwen3-0.6B tokenizer")
@@ -37,7 +41,7 @@ class PipelineSmokeTest(unittest.TestCase):
             train_file.write_text("\n".join(json.dumps(r) for r in data), encoding="utf-8")
             common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                       "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "4",
-                      "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3"]
+                      "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3"] + OLD_SETUP
             run = tmp / "run"
             train.main(common + ["--margin", "fixed", "--gamma", "0.5", "--output", str(run / "fixed-g0.5")])
             train.main(common + ["--output", str(run / "zeroparam-sd-inner")])  # Z0 is the default
@@ -59,15 +63,13 @@ class PipelineSmokeTest(unittest.TestCase):
             dev = tmp / "dev.jsonl"
             dev.write_text("\n".join(json.dumps(r) for r in data[:4]), encoding="utf-8")
 
-            # DPO: the reference is the model with the adapter disabled, and the fresh LoRA adapter is a
-            # no-op, so the first loss is exactly log 2.
-            rw_run = tmp / "reward-run"
-            train.main(common + ["--reward", "dpo", "--margin", "fixed", "--gamma", "0",
-                                 "--output", str(rw_run / "dpo-fixed-g0")])
-            self.assertEqual(json.loads((rw_run / "dpo-fixed-g0" / "margin_stats.json").read_text())["variant"],
-                             "dpo-fixed-g0")
-            first_dpo = json.loads((rw_run / "dpo-fixed-g0" / "metrics.jsonl").read_text().splitlines()[0])
-            self.assertAlmostEqual(first_dpo["loss"], math.log(2), places=5)
+            with self.assertRaises(SystemExit):  # DPO was removed
+                train.main(common + ["--reward", "dpo", "--output", str(tmp / "bad-dpo")])
+            # another beta is named simpo-b<beta>-...
+            train.main(common + ["--margin", "fixed", "--gamma", "2.5", "--beta", "5", "--max-steps", "1",
+                                 "--output", str(tmp / "beta-run" / "b5")])
+            self.assertEqual(json.loads((tmp / "beta-run" / "b5" / "margin_stats.json").read_text())["variant"],
+                             "simpo-b5-fixed-g2.5")
             # train.py --eval-data caches the trained model's log-probabilities; score_pairs.py uses
             # them instead of loading the model, with the same result as scoring from scratch
             from adaptive_simpo import evalcache
@@ -88,24 +90,7 @@ class PipelineSmokeTest(unittest.TestCase):
             other.write_text(dev.read_text(encoding="utf-8") + "\n", encoding="utf-8")
             self.assertIsNone(evalcache.load(ev_run / "fixed-g1", other, enc))  # other file content
 
-            # full fine-tuning keeps a frozen copy of the base model as the reference: the first
-            # step starts from the reference exactly, so the loss is log 2 again
-            full_run = tmp / "full-dpo-run"
-            train.main(common + ["--reward", "dpo", "--margin", "fixed", "--gamma", "0", "--no-lora",
-                                 "--output", str(full_run / "dpo-fixed-g0")])
-            full_dpo = [json.loads(l) for l in (full_run / "dpo-fixed-g0" / "metrics.jsonl").read_text().splitlines()]
-            self.assertAlmostEqual(full_dpo[0]["loss"], math.log(2), places=5)
-            self.assertNotAlmostEqual(full_dpo[-1]["reward_gap"], 0.0, places=6)  # the policy moved
-            score_pairs.main([str(full_run), "--split", "test", "--data", str(dev), "--batch-size", "2", "--no-base"])
-            full_scores = json.loads((full_run / "test_scores.json").read_text())
-            self.assertEqual(full_scores[0]["reward"], "dpo")
-            score_pairs.main([str(rw_run), "--split", "test", "--data", str(dev), "--batch-size", "2", "--no-base"])
-            rw_scores = {r["adapter"]: r for r in json.loads((rw_run / "test_scores.json").read_text())}
-            self.assertEqual(rw_scores["dpo-fixed-g0"]["reward"], "dpo")
-            self.assertIn("accuracy_mean_logp", rw_scores["dpo-fixed-g0"])
-            self.assertIsNone(score_pairs.select_fixed(list(rw_scores.values())))  # baselines are SimPO only
-
-            score_pairs.main([str(run), "--data", str(dev), "--batch-size", "2"])
+            score_pairs.main([str(run), "--split", "dev", "--data", str(dev), "--batch-size", "2"])
             scores = json.loads((run / "dev_scores.json").read_text())
             self.assertEqual([s["adapter"] for s in scores], ["base", "fixed-g0.5", "fixed-g0.75", "zeroparam-sd-inner"])
             self.assertIn(json.loads((run / "selection.json").read_text())["best_fixed"], ("fixed-g0.5", "fixed-g0.75"))
@@ -117,7 +102,7 @@ class PipelineSmokeTest(unittest.TestCase):
             gen = run / "gen"
             args = ["--model", str(model_dir), "--output", str(gen), "--device", "cpu", "--base",
                     "--adapter", f"fixed-g0.5={run / 'fixed-g0.5'}", "--adapter", f"zeroparam-sd-inner={run / 'zeroparam-sd-inner'}",
-                    "--num-prompts", "3", "--group", "2", "--max-new-tokens", "4"]
+                    "--train-data", str(train_file), "--num-prompts", "3", "--group", "2", "--max-new-tokens", "4"]
             generate.main(args)
             files = sorted(p.name for p in gen.glob("*-*.json"))
             self.assertEqual(len(files), 6)  # 2 groups x 3 policies
@@ -127,12 +112,14 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertLessEqual(first[0]["tokens"], 4)
             # a cache made with other sampling settings is refused, not mixed in
             with self.assertRaises(SystemExit):
-                generate.main(args + ["--top-k", "20"])
-            topk = run / "gen-k20"
+                generate.main(args + ["--top-k", "5"])
+            meta = json.loads((gen / "prompts.json").read_text(encoding="utf-8"))
+            self.assertEqual((meta["temperature"], meta["top_p"], meta["top_k"]), (0.7, 0.8, 20))  # the defaults
+            topk = run / "gen-k0"
             generate.main([a if a != str(gen) else str(topk) for a in args]
-                          + ["--temperature", "0.7", "--top-p", "0.8", "--top-k", "20"])
+                          + ["--temperature", "0.9", "--top-p", "1", "--top-k", "0"])
             meta = json.loads((topk / "prompts.json").read_text(encoding="utf-8"))
-            self.assertEqual((meta["temperature"], meta["top_p"], meta["top_k"]), (0.7, 0.8, 20))
+            self.assertEqual((meta["temperature"], meta["top_p"], meta["top_k"]), (0.9, 1.0, 0))
             self.assertEqual(len(list(topk.glob("*-*.json"))), 6)
 
     def test_micro_batch_matches_one_pass(self):
@@ -156,10 +143,10 @@ class PipelineSmokeTest(unittest.TestCase):
             train_file = tmp / "train.jsonl"
             train_file.write_text("\n".join(data), encoding="utf-8")
             for margin in (["--margin", "zeroparam"], ["--margin", "fixed", "--gamma", "1"],
-                           ["--reward", "dpo", "--margin", "fixed", "--gamma", "0", "--no-lora"]):
+                           ["--margin", "fixed", "--gamma", "1", "--no-lora"]):
                 common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                           "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "8", "--max-length", "96",
-                          "--max-prompt", "48", "--lr", "1e-3", "--checkpoint-every", "0"] + margin
+                          "--max-prompt", "48", "--lr", "1e-3", "--checkpoint-every", "0"] + OLD_SETUP + margin
                 one, two = tmp / "one", tmp / "two"
                 train.main(common + ["--output", str(one)])
                 train.main(common + ["--micro-batch", "3", "--output", str(two)])
@@ -205,7 +192,7 @@ class PipelineSmokeTest(unittest.TestCase):
             common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                       "--no-bf16", "--no-gradient-checkpointing", "--batch-size", "4", "--epochs", "2",
                       "--max-length", "96", "--max-prompt", "48", "--lr", "1e-3", "--margin", "fixed",
-                      "--gamma", "1", "--checkpoint-every", "3"]
+                      "--gamma", "1", "--checkpoint-every", "3"] + OLD_SETUP
             train.main(common + ["--output", str(tmp / "full")])
 
             calls = {"n": 0}
@@ -286,7 +273,7 @@ class PipelineSmokeTest(unittest.TestCase):
             common = ["--model", str(model_dir), "--data", str(train_file), "--device", "cpu",
                       "--no-gradient-checkpointing", "--batch-size", "4", "--max-length", "96",
                       "--max-prompt", "48", "--lr", "1e-3", "--margin", "fixed", "--gamma", "1",
-                      "--checkpoint-every", "2"]
+                      "--checkpoint-every", "2"] + OLD_SETUP
             run = tmp / "run"
             train.main(common + ["--no-lora", "--output", str(run / "full")])
             self.assertTrue(is_full_dir(run / "full"))
@@ -326,7 +313,7 @@ class PipelineSmokeTest(unittest.TestCase):
             gen = tmp / "gen"
             generate.main(["--model", str(model_dir), "--output", str(gen), "--device", "cpu", "--base",
                            "--adapter", f"full={run / 'full'}", "--adapter", f"lora={run / 'lora'}",
-                           "--num-prompts", "2", "--group", "2", "--max-new-tokens", "4"])
+                           "--train-data", str(train_file), "--num-prompts", "2", "--group", "2", "--max-new-tokens", "4"])
             self.assertEqual(sorted(p.name for p in gen.glob("*-*.json")),
                              ["000-base.json", "000-full.json", "000-lora.json"])
 

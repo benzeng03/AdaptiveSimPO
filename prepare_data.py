@@ -1,22 +1,16 @@
-"""Build larger, prompt-disjoint train/dev/test subsets of UltraFeedback-binarized.
+"""Build the prompt files of the experiments from UltraFeedback-binarized.
 
-The existing pilot files (256 train pairs, 64 dev pairs) are kept as prefixes of the
-new train and dev files, so earlier runs remain comparable. The rest is sampled with
-a fixed seed:
+    uf_train4096.jsonl   4,096 train_prefs pairs (seed 42): the training prompts that
+                         cloud/onpolicy.sh samples on-policy answers for
+    uf_test2000.jsonl    every test_prefs row as is: the test prompts
 
-    train  <- train_prefs  (default 4096 pairs)
-    dev    <- test_prefs   (default 500 pairs; selects the fixed-margin baseline)
-    test   <- test_prefs   (every remaining eligible pair; reporting only)
-
-It also writes uf_test2000.jsonl, every test_prefs row as is: the test set of the reported
-experiments (its prompts are the on-policy test prompts, cloud/onpolicy.sh), while the training
-prompts of uf_train4096.jsonl are the on-policy training prompts. dev and test are the earlier
-off-policy evaluation split of the same test_prefs pairs.
-
-No prompt appears in more than one split. Pairs with an empty or identical chosen and
-rejected answer are skipped. Each JSONL row is
-{"prompt", "chosen", "rejected", "score_chosen", "score_rejected"}, where chosen and
-rejected are the final assistant messages and the prompt is whitespace-stripped.
+No training prompt is a test prompt. The 256 pilot training pairs (data/uf_original_train.jsonl)
+are the first rows of the training file. The training sample is drawn after an earlier off-policy
+dev/test split of test_prefs (500 dev pairs, the rest test), which is still sampled, but not
+written, so that seed 42 reproduces the same training prompts. Pairs with an empty or identical
+chosen and rejected answer are skipped. Each JSONL row is
+{"prompt", "chosen", "rejected", "score_chosen", "score_rejected"}, where chosen and rejected are
+the final assistant messages and the prompt is whitespace-stripped.
 """
 import argparse
 import json
@@ -87,8 +81,8 @@ def main(argv=None):
     p.add_argument("--pilot-train", type=Path, default=HERE / "data/uf_original_train.jsonl")
     p.add_argument("--pilot-dev", type=Path, default=HERE / "data/uf_original_test.jsonl")
     p.add_argument("--train-size", type=int, default=4096)
-    p.add_argument("--dev-size", type=int, default=500)
-    p.add_argument("--test-size", type=int, default=0, help="0 = every remaining eligible pair")
+    p.add_argument("--dev-size", type=int, default=500, help="earlier dev split (not written)")
+    p.add_argument("--test-size", type=int, default=0, help="earlier test split (not written); 0 = the rest")
     p.add_argument("--out-dir", type=Path, default=HERE / "data")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--overwrite", action="store_true")
@@ -110,19 +104,17 @@ def main(argv=None):
     train = pilot_train + sample(train_off, args.train_size - len(pilot_train), used, rng)
     if len(dev) < args.dev_size or len(train) < args.train_size or (args.test_size and len(test) < args.test_size):
         p.error("not enough eligible pairs for the requested sizes")
-    splits = {"train": train, "dev": dev, "test": test}
+    splits = {"train": train, "dev": dev, "test": test}  # dev and test only fix the random sequence
     prompts = [{r["prompt"] for r in rows} for rows in splits.values()]
     assert all(len(rows) == len(ps) for rows, ps in zip(splits.values(), prompts)), "duplicate prompts"
     assert not (prompts[0] & prompts[1] or prompts[0] & prompts[2] or prompts[1] & prompts[2])
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    for name, rows in splits.items():
-        path = args.out_dir / f"uf_{name}{len(rows)}.jsonl"
-        write_jsonl(path, rows, args.overwrite)
-        ties = sum(r["score_chosen"] == r["score_rejected"] for r in rows)
-        print(f"[data] {name}: {len(rows)} pairs ({ties} score ties) -> {path}")
-    # The test set of the reported experiments: every test_prefs row as is (its prompts are the
-    # on-policy test prompts, cloud/onpolicy.sh); none of them is a training prompt.
+    path = args.out_dir / f"uf_train{len(train)}.jsonl"
+    write_jsonl(path, train, args.overwrite)
+    print(f"[data] train: {len(train)} pairs -> {path}")
+    # The test set: every test_prefs row as is (its prompts are the on-policy test prompts,
+    # cloud/onpolicy.sh); none of them is a training prompt.
     assert not prompts[0] & {r["prompt"] for r in test_off}
     path = args.out_dir / f"uf_test{len(test_off)}.jsonl"
     write_jsonl(path, test_off, args.overwrite)

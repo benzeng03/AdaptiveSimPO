@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build SimPO-style on-policy preference data on the GPU VM (onpolicy/decode.py, onpolicy/annotate.py):
-# Qwen3-0.6B answers every prompt of the train / dev / test files once per seed (13 21 42 79 100;
+# Qwen3-0.6B answers every prompt of the train and test files once per seed (13 21 42 79 100;
 # vLLM, at most 4096 new tokens, Qwen3 model-card sampling: temperature 0.7, top-p 0.8, top-k 20;
 # SimPO used temperature 0.8, top-p 0.95), prompts with identical answers under
 # every seed are dropped, RLHFlow/ArmoRM-Llama3-8B-v0.1 scores each answer, and the highest / lowest

@@ -120,7 +120,7 @@ def _chunked_answer_logps(lm, ids, mask, labels, chunk=64, average=True):
 
 def batch_logps(model, rows, tokenizer, max_length, max_prompt, device, chat_prompt=True, average=True,
                 truncation="always"):
-    """Per-token mean (average=True, SimPO) or summed (average=False, DPO) log-probabilities
+    """Per-token mean (average=True, SimPO) or summed (average=False) log-probabilities
     (chosen, rejected) for a list of pairs."""
     sums, lengths = _answer_logps(model, rows, tokenizer, max_length, max_prompt, device, chat_prompt, truncation)
     return (sums / lengths if average else sums).chunk(2)

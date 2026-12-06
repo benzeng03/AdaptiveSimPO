@@ -8,7 +8,7 @@ on the same prompts, so it is left out here. The target is the per-prompt score 
 (1 win, 0.5 tie, 0 loss), fitted by maximum likelihood with fractional targets (Newton steps).
 Lengths are answer lengths in characters, as in AlpacaEval. The 95% interval is a prompt bootstrap.
 
-    python research/lc_winrate.py GEN/llm-judge-gpt-6.2-sol-medium-calibrated-batch-vs-gpt4-reference
+    python research/lc_winrate.py GEN/llm-judge-gpt-6.2-sol-low-zeroparam-sd-inner-vs-fixed-g1
 """
 import argparse
 import json

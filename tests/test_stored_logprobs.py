@@ -91,7 +91,7 @@ class StoredLogprobTests(unittest.TestCase):
         data.write_text("".join(json.dumps(r) + "\n" for r in mixed), encoding="utf-8")
         common = ["--model", str(self.model_dir), "--data", str(data), "--device", "cpu", "--no-bf16",
                   "--no-gradient-checkpointing", "--max-length", "256", "--max-prompt", "128", "--truncation", "simpo",
-                  "--lr", "1e-3", "--margin", "zeroparam", "--batch-size", "4",
+                  "--lr", "1e-3", "--margin", "zeroparam", "--batch-size", "4", "--lora", "--schedule", "constant", "--micro-batch", "0",
                   "--checkpoint-every", "0", "--max-steps", "1"]
         train.main(common + ["--output", str(tmp / "stored")])
         train.main(common + ["--no-stored-logprobs", "--output", str(tmp / "forward")])

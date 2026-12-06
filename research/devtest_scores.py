@@ -1,17 +1,14 @@
-"""Accuracy on the merged dev+test set (data/uf_devtest1986.jsonl: the 500 dev pairs, then the
-1486 test pairs; the two splits share no prompt).
+"""Test-set accuracy of every scored model and paired comparisons with a baseline.
 
-The per-pair reward gaps already written by score_pairs.py (RUN/dev_scores.json and
-RUN/test_scores.json) are concatenated in that order, so the result is the same as scoring the
-merged file and stays consistent with the reported dev and test numbers. Each adapter is taken
-from the first run directory that has both splits for it. Writes OUT (default
-outputs/devtest1986_scores.json) with accuracy per adapter and paired comparisons with the
-baseline (bootstrap CI + exact McNemar, as in summarize.py).
+Reads the per-pair reward gaps that score_pairs.py wrote (RUN/test_scores.json) and writes OUT
+(default outputs/testset_scores.json) with accuracy per model and, for every other model, the paired
+difference from the baseline (bootstrap CI + exact McNemar, as in summarize.py). Each model is taken
+from the first run directory that has scores for it.
 
-    python research/devtest_scores.py outputs/run-A outputs/run-B --baseline fixed-g2
+    python research/devtest_scores.py outputs/run-A outputs/run-B --baseline fixed-g1
 
-With --dev-data none there is no dev split: the test scores alone are used (the on-policy test
-set, every test_prefs prompt).
+With --dev-data FILE the development scores (RUN/dev_scores.json) are prepended to the test scores,
+as in the earlier off-policy experiments; by default there is no development split.
 """
 import argparse
 import json
@@ -35,11 +32,11 @@ def load(run: Path, split: str):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", type=Path, nargs="+")
-    p.add_argument("--baseline", default="fixed-g2")
+    p.add_argument("--baseline", default="fixed-g1")
     p.add_argument("--adapters", nargs="+", help="only these adapters (default: all with dev and test scores)")
-    p.add_argument("--dev-data", type=Path, default=HERE / "data/uf_dev500.jsonl")
-    p.add_argument("--test-data", type=Path, default=HERE / "data/uf_test1486.jsonl")
-    p.add_argument("--out", type=Path, default=HERE / "outputs/devtest1986_scores.json")
+    p.add_argument("--dev-data", type=Path, default=Path("none"), help="development pairs, or none")
+    p.add_argument("--test-data", type=Path, default=HERE / "data/uf_onpolicy_test2000.jsonl")
+    p.add_argument("--out", type=Path, default=HERE / "outputs/testset_scores.json")
     a = p.parse_args(argv)
 
     no_dev = str(a.dev_data) == "none"
@@ -56,9 +53,9 @@ def main(argv=None):
                     raise SystemExit(f"{run}/{name}: scored on different dev/test files")
                 gaps[name], source[name] = d + t, str(run)
     if a.adapters and set(a.adapters) - set(gaps):
-        raise SystemExit(f"no dev+test scores for {sorted(set(a.adapters) - set(gaps))}")
+        raise SystemExit(f"no scores for {sorted(set(a.adapters) - set(gaps))}")
     if a.baseline not in gaps:
-        raise SystemExit(f"baseline {a.baseline} has no dev+test scores in {a.runs}")
+        raise SystemExit(f"baseline {a.baseline} has no scores in {a.runs}")
 
     base = gaps[a.baseline]
     results = []
@@ -77,7 +74,7 @@ def main(argv=None):
     order = lambda r: (r["adapter"] != "base", not r["adapter"].startswith("fixed-g"),
                        gamma(r["adapter"]), r["adapter"])
     results.sort(key=order)
-    a.out.write_text(json.dumps(dict(baseline=a.baseline, data=f"test set {a.test_data.name}" if no_dev else "dev500 + test1486", results=results), indent=2),
+    a.out.write_text(json.dumps(dict(baseline=a.baseline, data=f"test set {a.test_data.name}" if no_dev else f"{a.dev_data.name} + {a.test_data.name}", results=results), indent=2),
                      encoding="utf-8")
     for r in results:
         line = f"{r['adapter']:18s} {r['correct']}/{r['pairs']}  {100 * r['accuracy']:.2f}%  untied {100 * r['accuracy_untied']:.2f}%"

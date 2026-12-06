@@ -2,7 +2,7 @@
 
 Run it once on a new machine before training with longer sequences: every batch of 16 pairs is
 padded to its longest sequence, so the widths below cover the median, p90, p99 and longest
-batch of data/uf_train4096.jsonl without a length limit (seed 42 order). The learning rate is 0,
+batch of data/uf_onpolicy_train4096.jsonl without a length limit (seed 42 order). The learning rate is 0,
 so nothing is trained.
 
     .venv/bin/python cloud/len_probe.py                  # LoRA, no length limit
@@ -30,10 +30,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", choices=("lora", "full"), default="lora")
     p.add_argument("--model", default=str(HERE / "models/Qwen3-0.6B"))
-    p.add_argument("--data", default=str(HERE / "data/uf_train4096.jsonl"))
+    p.add_argument("--data", default=str(HERE / "data/uf_onpolicy_train4096.jsonl"))
     p.add_argument("--max-length", type=int, default=8192)
     p.add_argument("--max-prompt", type=int, default=4096)
-    p.add_argument("--truncation", choices=TRUNCATIONS, default="always")
+    p.add_argument("--truncation", choices=TRUNCATIONS, default="simpo")
     p.add_argument("--widths", type=int, nargs="+", default=[448, 1108, 1624, 2234, 2507])
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--fp32-master", choices=("auto", "gpu", "cpu", "off"), default="auto",

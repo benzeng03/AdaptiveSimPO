@@ -57,19 +57,15 @@ def main(argv=None):
     p.add_argument("--model", default=str(HERE / "models/Qwen3-0.6B"))
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--eval-data", type=Path, default=HERE / "data/alpaca_eval_gpt4_baseline.json")
-    p.add_argument("--train-data", type=Path, default=HERE / "data/uf_train4096.jsonl")
+    p.add_argument("--train-data", type=Path, default=HERE / "data/uf_onpolicy_train4096.jsonl",
+                   help="training pairs; AlpacaEval prompts that appear among them are left out")
     p.add_argument("--num-prompts", type=int, default=64)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--group", type=int, default=8)
-    p.add_argument("--temperature", type=float, default=0.9)
-    p.add_argument("--top-p", type=float, default=1.0)
-    p.add_argument("--top-k", type=int, default=0, help="0 = no top-k filtering")
-    p.add_argument("--max-new-tokens", type=int, default=4096)
-    p.add_argument("--greedy", action="store_true",
-                   help="greedy decoding (temperature / top-p / top-k are ignored)")
-    p.add_argument("--length-decay", type=float, nargs=2, metavar=("START", "FACTOR"), default=None,
-                   help="HF exponential_decay_length_penalty: after START new tokens the EOS score is raised "
-                        "by |score| * (FACTOR ** (n - START) - 1), so EOS becomes ever more likely")
+    p.add_argument("--group", type=int, default=16)
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--top-p", type=float, default=0.8)
+    p.add_argument("--top-k", type=int, default=20, help="0 = no top-k filtering")
+    p.add_argument("--max-new-tokens", type=int, default=2048)
     p.add_argument("--device", default="cuda")
     p.add_argument("--gpu-mem-fraction", type=float, default=0.9,
                    help="cap on the CUDA caching allocator (fraction of device memory); the growing KV "
@@ -97,15 +93,11 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
     meta = args.output / "prompts.json"
     sampling = dict(seed=args.seed, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-                    max_new_tokens=args.max_new_tokens,
-                    length_decay=None if args.length_decay is None else [int(args.length_decay[0]), args.length_decay[1]],
-                    greedy=args.greedy)
+                    max_new_tokens=args.max_new_tokens)
     if meta.exists():
         # cached group files are reused by name, so they must come from the same sampling settings
         old = json.loads(meta.read_text(encoding="utf-8"))
         old.setdefault("top_k", 0)  # written before --top-k existed, when top-k was always off
-        old.setdefault("length_decay", None)  # written before --length-decay existed
-        old.setdefault("greedy", False)  # written before --greedy existed
         diff = {k: (old.get(k), v) for k, v in sampling.items() if old.get(k) != v}
         if diff or old.get("indices") != indices:
             raise SystemExit(f"{args.output} holds generations made with other settings "
@@ -140,10 +132,6 @@ def main(argv=None):
             torch.manual_seed(args.seed + g)
             gen_kwargs = dict(do_sample=True, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
                               max_new_tokens=args.max_new_tokens, pad_token_id=tok.pad_token_id)
-            if args.greedy:
-                gen_kwargs.update(do_sample=False, temperature=None, top_p=None, top_k=None)
-            if args.length_decay is not None:
-                gen_kwargs["exponential_decay_length_penalty"] = (int(args.length_decay[0]), args.length_decay[1])
             with policies.use(name) as model:
                 seq = model.generate(**batch, **gen_kwargs)
             records = []

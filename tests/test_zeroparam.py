@@ -44,7 +44,8 @@ class TrainingTests(unittest.TestCase):
 
     def common(self, *extra):
         return ["--model", str(self.model_dir), "--data", str(self.data), "--device", "cpu", "--no-bf16",
-                "--no-gradient-checkpointing", "--max-length", "256", "--max-prompt", "128", "--lr", "1e-3", *extra]
+                "--no-gradient-checkpointing", "--max-length", "256", "--max-prompt", "128", "--lr", "1e-3",
+                "--lora", "--schedule", "constant", "--truncation", "always", "--micro-batch", "0", *extra]
 
     def metrics(self, out):
         return [json.loads(l) for l in (out / "metrics.jsonl").read_text().splitlines()]
@@ -120,8 +121,8 @@ class TrainingTests(unittest.TestCase):
             self.assertAlmostEqual(a["zp_sigma0"], b["zp_sigma0"], places=6)
             self.assertTrue(math.isclose(a["loss"], b["loss"], rel_tol=1e-3, abs_tol=1e-4), (a["step"], a["loss"], b["loss"]))
 
-    def test_reference_rewards_are_refused(self):
-        with self.assertRaises(SystemExit):
+    def test_removed_reward_option_is_refused(self):
+        with self.assertRaises(SystemExit):  # DPO and the --reward option were removed
             self.train.main(self.common("--reward", "dpo", "--batch-size", "8", "--output", str(self.dir / "bad")))
 
 

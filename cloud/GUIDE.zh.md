@@ -1,6 +1,6 @@
 # 在 Google Cloud 上训练 AdaptiveSimPO
 
-云上负责训练、偏好对打分和生成。GPT 判定要用本机的 Codex 桌面版，所以生成完要把结果下载回本机再判。
+云上负责训练、偏好对打分和生成。GPT 判定要用本机的 Codex 桌面版，所以生成完要把结果下载回本机再判。（英文版见 `cloud/GUIDE.md`。）
 
 整个流程分三处操作：
 
@@ -63,29 +63,26 @@ gcloud compute ssh <用户名>@simpo-l4 --zone us-central1-a
 
 `<用户名>` 是浏览器 SSH 登录时的那个 Linux 用户，代码就放在它的家目录下。不写的话，gcloud 会用本机的 Windows 用户名登录，看不到那份代码。
 
-### 打包数据（本机）
-
-训练和评测用的 JSONL 不在 git 里，需要手动传上去：
-
-```powershell
-tar -czf cloud_data.tgz data/uf_train4096.jsonl data/uf_dev500.jsonl data/uf_test1486.jsonl data/arena-hard-v0.1/question.jsonl
-```
-
-```powershell
-gcloud compute scp cloud_data.tgz <用户名>@simpo-l4:cloud_data.tgz --zone us-central1-a
-```
-
-Windows 上远程路径不要写 `~`，不带目录的文件名就是家目录。
-
-### 取代码并解压数据（云主机）
+### 取代码（云主机）
 
 ```bash
 git clone https://github.com/benzeng03/AdaptiveSimPO.git
 cd AdaptiveSimPO
-tar -xzf ~/cloud_data.tgz
 ```
 
 以后代码有更新，在 `~/AdaptiveSimPO` 里运行 `git pull` 即可。
+
+### 数据（云主机）
+
+数据文件不在 git 里。把 UltraFeedback-binarized 的两个官方 Parquet 文件（[HuggingFaceH4/ultrafeedback_binarized](https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized) 的 `train_prefs`、`test_prefs`）放进 `data/ultrafeedback_binarized/`。装好环境后（第 5 步）运行 `prepare_data.py`，它会写出训练 prompt 文件 `data/uf_train4096.jsonl` 和测试 prompt 文件 `data/uf_test2000.jsonl`。要在 Arena-Hard 上生成的话，还要把 `question.jsonl`（来自 `lm-sys/arena-hard-auto` 的 v0.1）放到 `data/arena-hard-v0.1/`。
+
+从本机上传文件：
+
+```powershell
+gcloud compute scp <本机文件> <用户名>@simpo-l4:AdaptiveSimPO/data/ --zone us-central1-a
+```
+
+Windows 上远程路径不要写 `~`，不带目录的文件名就是家目录。
 
 ## 5. 安装环境并测显存（云主机）
 
@@ -100,11 +97,19 @@ bash cloud/setup.sh
 3. 检查数据文件和 CUDA。
 4. 跑单元测试。
 
-换了长度设置或训练方式时，可以先测一步训练的耗时和显存（学习率为 0，不会训练）：
+然后生成 prompt 文件和 on-policy 偏好对：
 
 ```bash
-.venv/bin/python cloud/len_probe.py --mode full --max-length 1024 --max-prompt 512 --truncation simpo --widths 448 800 1024
-.venv/bin/python cloud/len_probe.py              # LoRA，不限长度
+.venv/bin/python prepare_data.py
+bash cloud/onpolicy.sh
+```
+
+`onpolicy.sh` 另建一个环境 `.venv-gen`（Python 3.12 + vLLM），下载 ArmoRM-Llama3-8B-v0.1（约 15 GB），让 Qwen3-0.6B 对每个训练和测试 prompt 各采样 5 个回答（temperature 0.7、top-p 0.8、top-k 20），用 ArmoRM 打分，取最高分和最低分组成一对，写出 `data/uf_onpolicy_train4096.jsonl`（3,832 对）和 `data/uf_onpolicy_test2000.jsonl`（1,860 对）。每个采样的 token log-probability 也存进去，训练时 Z0 的 σ₀ 可以直接用。中断后重跑会跳过已完成的种子。
+
+换了长度设置或机器时，可以先测一步训练的耗时和显存（学习率为 0，不会训练）：
+
+```bash
+.venv/bin/python cloud/len_probe.py --mode full --max-length 1024 --max-prompt 512 --widths 448 800 1024
 ```
 
 每个宽度跑一步，输出耗时和显存峰值，放不下的显示 `OOM`。
@@ -122,31 +127,31 @@ cd ~/AdaptiveSimPO
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
-**第一步（可选）：在 384 长度下复现，检查新机器的结果和本机是否接近。**
+`run.sh` 的默认值就是论文的设置：全参数微调、batch 128（micro-batch 16）、学习率 3e-5（10% 预热 + cosine，梯度裁剪 1）、SimPO 的 1024/512 截断，训练 SimPO β=2 γ=1 和 Z0，然后在完整的 AlpacaEval（805 题）和 Arena-Hard（500 题）上生成：
 
 ```bash
-bash cloud/run.sh --variants "fixed:2 calibrated" --alpaca 0
+bash cloud/run.sh --attn flash_attention_2 --shutdown
 ```
 
-本机在 dev+test（1986 对）上的准确率是 fixed γ=2 66.06%、calibrated 65.61%；L4 上复现为 65.86% 和 65.96%。换了 GPU，结果不会逐位一致，相差 1 个百分点左右属于正常。
-
-**第二步：正式实验。** 全参数微调，SimPO 的长度设置，4 个学习率 × 5 个 margin，然后在完整的 AlpacaEval 和 Arena-Hard 上生成，跑完自动关机：
+论文里 0.6B 的 SimPO 网格：
 
 ```bash
-bash cloud/run.sh --full --simpo-length --fp32-master gpu --lr "3e-7 1e-6 3e-6 1e-5" \
-  --variants "fixed:0.5 fixed:1 fixed:1.5 fixed:2 calibrated" \
-  --alpaca 805 --arena 500 --shutdown
+bash cloud/run.sh --lr "1e-5 2e-5 3e-5" --variants "fixed:0.5 fixed:1 fixed:1.5" --alpaca 0 --arena 0
+bash cloud/run.sh --beta 5 --variants "fixed:2.5" --alpaca 0 --arena 0
+bash cloud/run.sh --beta 10 --variants "fixed:5" --alpaca 0 --arena 0
 ```
 
-训练配置见文末的“正式实验的设置”。按 L4 上的实测估计（未跑完整实验）：每个模型训练约 50 分钟，20 个约 16–17 小时；加上打分和生成，总共约 20 小时。
+在 L4 上每个模型训练约 45 分钟（30 步），在完整的两个 prompt 集上生成两个模型约 3 小时。
 
 `run.sh` 依次做这些事：
 
 1. 逐个训练变体，已训练完的会跳过，训到一半的从 checkpoint 接着训。
-2. 在 dev 和 test 上打分，再合并成 1986 对的结果。
-3. 取合并集上最好的 fixed（γ 和学习率一起选）作基线，calibrated 也取合并集上最好的学习率。
+2. 在测试对上打分，写出 `testset_scores.json`（每个模型的准确率和与基线的配对比较）。
+3. 取测试集上最好的 fixed 作基线，Z0 也取最好的学习率（事后选，对基线有利）。
 4. 这两个模型生成回答。
 5. 把 run 目录打包成 `outputs/<run>.tar.gz`（全参数模型的权重不打包）。
+
+换起始模型（例如 Qwen3-4B，要用 A100 40 GB）：`onpolicy/decode.py`、`generate.py` 加 `--model`，训练用 `EXTRA_TRAIN_ARGS="--model models/Qwen3-4B --micro-batch 8"`。
 
 日志在 `outputs/<run>/run.log`，开头一行写着 run 目录名，记下来，续跑时要用。所有参数可以用 `bash cloud/run.sh --help` 查看。
 
@@ -162,7 +167,7 @@ tmux attach -t simpo
 
 ```bash
 tail -f outputs/run-*/run.log                                 # 实时日志
-grep -c . outputs/run-*/calibrated-lr1e-06/metrics.jsonl      # 某个变体已经训练了多少步（共 256 步）
+grep -c . outputs/run-*/zeroparam-sd-inner/metrics.jsonl      # 某个变体已经训练了多少步（共 30 步）
 grep "=== .* training" outputs/run-*/run.log                  # 每个变体的开始时间和序号
 nvidia-smi                                                    # 显存与 GPU 占用
 ```
@@ -175,7 +180,7 @@ bash cloud/run.sh --run-dir outputs/<run> <和原来相同的参数>
 
 续跑时：
 - 已训练完的变体会跳过。
-- 正在训练的那个变体从最近一次 checkpoint 接着训（每 32 步存一次，可用 `--checkpoint-every` 改），日志里会出现 `resuming from checkpoint at step N`。最多重训 31 步。参数和 checkpoint 不一致时会报错，不会混着训。
+- 正在训练的那个变体从最近一次 checkpoint 接着训（每 32 步存一次，30 步的训练要用 `--checkpoint-every 16` 才会存），日志里会出现 `resuming from checkpoint at step N`。参数和 checkpoint 不一致时会报错，不会混着训。
 - 打分会整个重跑。
 - 已经生成完的组会直接复用。
 
@@ -237,27 +242,23 @@ gcloud compute scp <用户名>@simpo-l4:AdaptiveSimPO/outputs/<run>.tar.gz outpu
 tar -xzf outputs/<run>.tar.gz -C outputs
 ```
 
-偏好对的结果已经在 `outputs/<run>/results.md` 和 `devtest1986_scores.json` 里。
+偏好对的结果已经在 `outputs/<run>/results.md` 和 `testset_scores.json` 里。
 
 模型的 `training_args.json` 里记的是云主机上的路径，全参数模型的权重也不在压缩包里，所以不要在本机对它们重新运行 `score_pairs.py`。打分已经在云上做完了。
 
 ## 9. GPT 判定（本机）
 
-基线和 calibrated 的名字以 `run.log` 里 `=== dev+test accuracy (baseline ...; best calibrated: ...)` 那一行为准，比如 `fixed-g1.5-lr3e-06` 和 `calibrated-lr1e-06`。以完整的 AlpacaEval 为例：
+基线和 Z0 的名字以 `run.log` 里 `=== test-set accuracy (baseline ...; best fixed: ...; best Z0: ...)` 那一行为准，比如 `fixed-g1` 和 `zeroparam-sd-inner`。以完整的 AlpacaEval 为例：
 
 ```powershell
-.\.venv\Scripts\python.exe research\llm_judge.py outputs\<run>\generations-ae805-seed42-g16 --variant <calibrated 名> --baseline <基线名>
-```
-
-```powershell
-.\.venv\Scripts\python.exe research\lc_winrate.py outputs\<run>\generations-ae805-seed42-g16\llm-judge-gpt-6.2-sol-medium-<calibrated 名>-vs-<基线名>
+.\.venv\Scripts\python.exe research\llm_judge.py outputs\<run>\generations-ae805-seed42-g16-t0.7-p0.8-k20 --variant zeroparam-sd-inner --baseline <基线名>
 ```
 
 ```powershell
 .\.venv\Scripts\python.exe summarize.py outputs\<run>
 ```
 
-Arena-Hard 同理，把目录换成 `generations-ah500-seed42-g16`。
+Arena-Hard 同理，把目录换成 `generations-ah500-seed42-g16-t0.7-p0.8-k20`。判定默认用 GPT-6.2-Sol、low reasoning effort，两种回答顺序各判一次。
 
 ## 10. 关机与清理（网页控制台）
 
@@ -267,33 +268,23 @@ Arena-Hard 同理，把目录换成 `generations-ah500-seed42-g16`。
 
 ---
 
-### 正式实验的设置
+### 论文的设置
 
 | 项目 | 设置 |
 |---|---|
-| 模型 | Qwen3-0.6B，**全参数微调**（596,049,920 个参数），bf16 前向和反向，梯度检查点 |
-| 优化器 | AdamW，**fp32 主权重和 fp32 动量**（fused AdamW，放在 GPU 上），每步把主权重写回 bf16 模型；weight decay 0，学习率常数，不做梯度裁剪 |
-| 学习率 | **3e-7、1e-6、3e-6、1e-5** |
-| 损失 | SimPO，β=2 |
-| margin | fixed γ ∈ **{0.5, 1, 1.5, 2}**，加 calibrated（γ_i=(1−k̂)r_i，k̂=2μ/σ² 取当前 batch 的 16 个 gap，下界 0.01） |
-| 模型数 | 5 个 margin × 4 个学习率 = **20 个** |
-| 数据 | `uf_train4096`，batch 16（一次前向，不累积），1 epoch = 256 步，seed 42（各变体的数据顺序相同） |
-| 长度 | **SimPO 的 Mistral-7B-Base 设置**：总长 ≤ 1024，prompt ≤ 512，按 SimPO 的规则截断：只有 prompt 加较长回答超过 1024 时才把 prompt 截到最后 512 个 token，仍然超长再把两个回答都截到 1024−512=512 个 token |
-| checkpoint | 每 32 步一次（约 7 GB，约 23 秒；最后一步不存） |
-| 实测（L4） | 截断后训练集 3.5% 的对截了 prompt、3.5% 截了回答；batch 宽度平均 924，256 个 batch 里 45 个顶到 1024；宽度 448 / 800 / 1024 时 4.8 / 9.2 / 11.4 秒/步，显存峰值 13.2 GiB |
-| 评测 | dev 500 + test 1486 合并成 1986 对，打分用同样的长度和截断；基线取合并集上最好的 fixed（γ 和学习率一起事后选，对基线有利），calibrated 也取最好的学习率 |
-| 生成 | 基线和 calibrated；AlpacaEval 805 题（排除与训练集重复的 1 题，实际 804）、Arena-Hard v0.1 500 题；temperature 0.9、top-p 1、最多 4096 个新 token、seed 42、每组 16 题 |
-| 判定 | 本机，GPT-6.2-Sol 双向判定 + LC 胜率（第 9 步） |
+| 模型 | Qwen3-0.6B，全参数微调，bf16 前向和反向，梯度检查点 |
+| 优化器 | AdamW，fp32 主权重和 fp32 动量（`--fp32-master cpu` 放在内存里，`gpu` 放在显存里），weight decay 0 |
+| 调度 | 学习率 3e-5，前 10% 线性预热，之后 cosine 衰减，梯度范数裁剪 1 |
+| 数据 | on-policy 偏好对：训练 3,832 对，测试 1,860 对；batch 128（micro-batch 16），1 epoch = 30 步，seed 42 |
+| 长度 | SimPO 的规则：prompt 加较长回答超过 1024 时，prompt 保留最后 512 个 token，仍然超长再把两个回答都截到 512 |
+| 损失 | Z0（σ₀ 为起始模型训练对 gap 的标准差，0.6B 为 0.197）；对照 SimPO β=2 γ∈{0.5,1,1.5} × 学习率 {1,2,3}e-5，以及 3e-5 下 β=5 γ=2.5、β=10 γ=5 |
+| 评测 | 测试对上的排序准确率；配对 bootstrap 区间和精确 McNemar 检验 |
+| 生成 | AlpacaEval 805 题（排除与训练重复的 1 题，实际判 804）、Arena-Hard v0.1 500 题；temperature 0.7、top-p 0.8、top-k 20、最多 2048 个新 token、seed 42、每组 16 题 |
+| 判定 | 本机，GPT-6.2-Sol，low reasoning effort，双向判定（第 9 步） |
 
 ### 说明
 
-- **全参数微调**（`--full`）：模型权重仍是 bf16，但 AdamW 更新的是 fp32 主权重，所以 3e-7 这样的小学习率不会被舍入掉。主权重和 Adam 状态约 7 GB：
-  - `--fp32-master gpu`：放在显存里。SimPO 长度（1024）下峰值 13.2 GiB，L4 放得下，正式实验用这个。不限长度时峰值 20.8 GiB，在 L4 上太紧。
-  - `--fp32-master cpu`（`run.sh` 的默认值）：放在内存里，每步慢约 1 秒，不限长度时显存峰值只有 13.8 GiB。
-  - 每个训练好的模型约 1.1 GB，留在云主机上。
-- **学习率网格**（`--lr` 给多个值）：每个变体在每个学习率下各训一次，名字带后缀，比如 `fixed-g2-lr1e-06`、`calibrated-lr3e-07`。只给一个学习率时名字不带后缀。
-- **长度设置**：
-  - 默认：总长 ≤ 384、prompt ≤ 192，每个 prompt 都截到最后 192 个 token（`--truncation always`）。这是之前本机实验用的设置。
-  - `--simpo-length`：等于 `--max-length 1024 --max-prompt 512 --truncation simpo`。
-  - `--no-length-limit`：总长 ≤ 8192、prompt ≤ 4096，数据里没有这么长的，等于不截断。
-- 改了长度设置或训练方式以后，fixed γ 基线必须在同一台机器、同样的设置下重训，才能和 calibrated 比较。上面的正式实验命令已经包含了整个网格。
+- **全参数微调**是默认设置；`--lora` 改为训练 LoRA adapter（r=16，q/v）。模型权重是 bf16，AdamW 更新的是 fp32 主权重，所以小学习率不会被舍入掉。主权重和 Adam 状态约 7 GB；每个训练好的模型约 1.1 GB，留在云主机上。
+- **学习率网格**（`--lr` 给多个值）：每个变体在每个学习率下各训一次，名字带后缀，比如 `fixed-g1-lr1e-05`。只给一个学习率时名字不带后缀。β 不是 2 时，fixed 变体名为 `simpo-b<β>-fixed-g<γ>`。
+- **长度**：默认 1024 / 512 / `simpo` 截断；`--truncation always` 把每个 prompt 都截到 `--max-prompt`；`--no-length-limit` 等于总长 8192、prompt 4096，相当于不截断。
+- 改了长度设置或训练方式以后，SimPO 基线必须在同一台机器、同样的设置下重训，才能和 Z0 比较。

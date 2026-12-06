@@ -93,18 +93,3 @@ def simpo_loss(chosen_logps, rejected_logps, beta, cfg: MarginConfig, sigma0: fl
         raise ValueError("expected paired chosen/rejected log probabilities")
     return margin_loss(beta * (chosen_logps.float() - rejected_logps.float()), cfg, sigma0)
 
-
-def dpo_loss(policy_chosen, policy_rejected, ref_chosen, ref_rejected, beta):
-    """Mean DPO loss (Rafailov et al., 2023) on summed log probabilities.
-
-    r_i = beta * ((log pi(y_w|x) - log ref(y_w|x)) - (log pi(y_l|x) - log ref(y_l|x))),
-    L_i = softplus(-r_i): margin_loss with the zero fixed margin.
-    """
-    if not math.isfinite(beta) or beta <= 0:
-        raise ValueError("beta must be positive and finite")
-    shapes = {t.shape for t in (policy_chosen, policy_rejected, ref_chosen, ref_rejected)}
-    if len(shapes) != 1:
-        raise ValueError("expected paired policy/reference log probabilities")
-    ref = (ref_chosen.detach().float() - ref_rejected.detach().float())
-    scores = beta * (policy_chosen.float() - policy_rejected.float() - ref)
-    return margin_loss(scores, MarginConfig("fixed", 0.0))
