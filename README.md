@@ -113,7 +113,7 @@ Training curves on Qwen3-0.6B (learning rate $3\times10^{-5}$, top) and Qwen3-4B
 
 ![Test-gap densities](assets/test_gaps.png)
 
-Density of the test gaps $\Delta/\sigma_0$, truncated to $[-5,15]$, for the starting model, the SimPO comparator and Z0. The standard deviation of the test gaps is $6.5\sigma_0$ for SimPO and $5.2\sigma_0$ for Z0 on 0.6B, and $12.5\sigma_0$ and $3.7\sigma_0$ on 4B.
+Density of the test gaps $\Delta/\sigma_0$, truncated to $[-5,10]$, for the starting model, the SimPO comparator and Z0. The standard deviation of the test gaps is $6.5\sigma_0$ for SimPO and $5.2\sigma_0$ for Z0 on 0.6B, and $12.5\sigma_0$ and $3.7\sigma_0$ on 4B.
 
 On Qwen3-0.6B the batch mean gaps of Z0 and SimPO moved almost together, while Z0's gradient weights fell lower. On Qwen3-4B the two methods ranked similar fractions of each batch correctly, but SimPO kept pushing the batch mean gap toward its target of $6.6\sigma_0$, while Z0 leveled off near its target of one $\sigma_0$. A larger target keeps rewarding pairs that are already well separated, so SimPO pushed its gaps further apart and ranked more test pairs correctly. Separating responses this far, however, can fit the preference labels at the expense of answer quality, consistent with the judge's preference for Z0. Z0's target of one initial standard deviation instead acts as a conservative estimate of how far the gaps need to separate, set from the starting model's gap distribution rather than by searching over fine-tuning runs.
 
